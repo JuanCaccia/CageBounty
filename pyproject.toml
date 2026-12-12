@@ -9,6 +9,7 @@ description = "Evidence-first, local-first security research assistant for deter
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "httpx>=0.28,<1",
     "pydantic>=2.10,<3",
 ]
 

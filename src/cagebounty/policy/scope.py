@@ -27,6 +27,7 @@ _FORBIDDEN_REQUEST_HEADERS = frozenset(
         "keep-alive",
         "x-http-method-override",
         "x-method-override",
+        "accept-encoding",
     }
 )
 
@@ -37,12 +38,22 @@ class PolicyViolation(ValueError):  # noqa: N818 - exact name from ARCHITECTURE.
 
 @dataclass(frozen=True, slots=True)
 class RequestIntent:
-    """Unverified request intent submitted to ScopePolicy.authorize()."""
+    """Unverified request intent submitted to ScopePolicy.authorize().
+
+    Headers and body are excluded from repr/str to prevent runtime credential leakage.
+    """
 
     method: str
     url: str
-    headers: Mapping[str, str] = field(default_factory=dict)
-    body: bytes | None = None
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    body: bytes | None = field(default=None, repr=False)
+
+    def __str__(self) -> str:
+        header_names = tuple(self.headers.keys()) if isinstance(self.headers, Mapping) else ()
+        return (
+            f"RequestIntent(method={self.method!r}, url={self.url!r}, "
+            f"header_names={header_names!r})"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,15 +178,20 @@ class ScopePolicy:
     def authorized_port(self) -> int:
         return self._authorized_port
 
-    def is_authorized_request(self, request: AuthorizedRequest) -> bool:
-        """Verify token provenance and re-check core MVP invariants (defense-in-depth)."""
+    def is_authorized_request(self, request: object) -> bool:
+        """Verify token provenance and re-check all canonical MVP invariants (defense-in-depth)."""
+        if not isinstance(request, AuthorizedRequest):
+            return False
+        expected_url = f"http://127.0.0.1:{self._authorized_port}{request.path}"
         return (
-            isinstance(request, AuthorizedRequest)
-            and request._policy_token is self._token
+            request._policy_token is self._token
             and request.method == "GET"
             and request.scheme == "http"
             and request.host == "127.0.0.1"
             and request.port == self._authorized_port
+            and request.url == expected_url
+            and _STRICT_MVP_URL_RE.fullmatch(request.url) is not None
+            and any(_match_path_template(tpl, request.path) for tpl in self._allowed_paths)
         )
 
     def authorize(self, intent: RequestIntent) -> AuthorizedRequest:

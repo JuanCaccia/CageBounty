@@ -79,9 +79,9 @@ def _validate_secret_value(ref_name: str, value: str | None) -> str:
         raise MissingCredentialError(
             f"Runtime credential {ref_name!r} must be at least {MIN_SECRET_LENGTH} characters"
         )
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+    if any(ord(ch) < 32 or ord(ch) >= 127 for ch in value):
         raise MissingCredentialError(
-            f"Runtime credential {ref_name!r} contains forbidden control characters"
+            f"Runtime credential {ref_name!r} contains forbidden control or non-ASCII characters"
         )
     return value
 
@@ -158,6 +158,9 @@ class Redactor:
             variants.update(_expand_secret_variants(secret))
         # Longest-first prevents partial replacement artifacts.
         self._text_patterns: tuple[str, ...] = tuple(sorted(variants, key=len, reverse=True))
+        self._lower_patterns: tuple[str, ...] = tuple(
+            sorted({p.lower() for p in variants}, key=len, reverse=True)
+        )
         self._byte_patterns: tuple[bytes, ...] = tuple(
             p.encode("utf-8") for p in self._text_patterns
         )
@@ -181,6 +184,14 @@ class Redactor:
         result = _AUTH_SCHEME_BYTES_RE.sub(rb"\1 " + placeholder_bytes, result)
         return result
 
+    def _scrub_header_name(self, lower_name: str) -> str:
+        result = lower_name
+        placeholder_lower = REDACTED_PLACEHOLDER.lower()
+        for pattern in self._lower_patterns:
+            if pattern in result:
+                result = result.replace(pattern, placeholder_lower)
+        return _AUTH_SCHEME_RE.sub(rf"\1 {placeholder_lower}", result)
+
     def _redact_headers(
         self,
         headers: Mapping[str, str] | Iterable[tuple[str, str]],
@@ -189,8 +200,9 @@ class Redactor:
         items = headers.items() if isinstance(headers, Mapping) else headers
         redacted: dict[str, str] = {}
         for name, value in items:
-            key = name.strip().lower()
-            if key in ALWAYS_REDACTED_HEADERS or key not in safe_allowlist:
+            raw_key = name.strip().lower()
+            key = self._scrub_header_name(raw_key)
+            if raw_key in ALWAYS_REDACTED_HEADERS or raw_key not in safe_allowlist:
                 redacted[key] = REDACTED_PLACEHOLDER
             else:
                 cleaned = self.redact_text(value)

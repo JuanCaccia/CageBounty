@@ -12,6 +12,14 @@ from pathlib import Path
 from cagebounty import __version__
 from cagebounty.config.loader import ConfigError, compute_config_digest, load_test_case
 from cagebounty.config.schema import TestCase
+from cagebounty.evidence.models import RunState
+from cagebounty.fixtures.mock_target import LocalMockServer, MockMode, MockTargetConfig
+from cagebounty.policy.redaction import MissingCredentialError, load_runtime_credentials
+from cagebounty.policy.scope import PolicyViolation, ScopePolicy
+from cagebounty.transport.httpx_transport import HttpxTransport
+from cagebounty.transport.interface import TransportLimits
+from cagebounty.workflow.models import RunExecutionResult
+from cagebounty.workflow.orchestrator import IdorOrchestrator
 
 
 def resolve_data_dir(override: Path | None = None) -> Path:
@@ -70,6 +78,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Execute the fixed three-control IDOR workflow against the local mock target.",
     )
     p_run.add_argument("--config", type=Path, required=True, help="Test-case JSON path.")
+    run_mode = p_run.add_mutually_exclusive_group(required=False)
+    run_mode.add_argument(
+        "--authorized-port",
+        type=int,
+        default=None,
+        help="Explicitly authorize the running local mock port on 127.0.0.1 (must match config).",
+    )
+    run_mode.add_argument(
+        "--mock-mode",
+        choices=("secure", "vulnerable"),
+        default=None,
+        help="Run against a bundled local 127.0.0.1 mock target in secure or vulnerable mode.",
+    )
 
     sub.add_parser("runs", help="List recorded local test runs.")
 
@@ -165,7 +186,30 @@ def _cmd_validate(config_path: Path) -> int:
     return 0
 
 
-def _cmd_run(config_path: Path) -> int:
+def _print_run_summary(result: RunExecutionResult) -> None:
+    print(f"Run ID        : {result.run.id}")
+    print(f"State         : {result.run.state.value}")
+    print(f"Verdict       : {result.verdict.status.value}")
+    print(f"Rule ID       : {result.verdict.rule_id}")
+    print(f"Reason codes  : {', '.join(result.verdict.reason_codes)}")
+    if result.run.failure_reason is not None:
+        print(f"Failure note  : {result.run.failure_reason}")
+    for item in result.evidence_items:
+        rec = item.record
+        status_display = "ERROR" if rec.response_status is None else str(rec.response_status)
+        print(
+            f"  [{rec.sequence_number}] {rec.control_type.value:<14} "
+            f"status={status_display:<5} duration={rec.duration_ms}ms "
+            f"digest={rec.record_digest[:16]}..."
+        )
+
+
+def _cmd_run(
+    config_path: Path,
+    *,
+    authorized_port: int | None,
+    mock_mode: str | None,
+) -> int:
     try:
         test_case = load_test_case(config_path)
     except ConfigError as exc:
@@ -173,12 +217,72 @@ def _cmd_run(config_path: Path) -> int:
         return 2
 
     print(f"Selected local target: {test_case.target_origin}", file=sys.stderr)
-    print(
-        "Error: execution transport and orchestrator are scheduled for Phase 2 "
-        "(no outbound networking code exists in Phase 1).",
-        file=sys.stderr,
-    )
-    return 2
+
+    if authorized_port is None and mock_mode is None:
+        print(
+            "Error: explicit local target authorization is required. "
+            "Pass --authorized-port <PORT> for an already-running local mock, "
+            "or --mock-mode {secure,vulnerable} to run against the bundled local fixture.",
+            file=sys.stderr,
+        )
+        return 2
+
+    limits = TransportLimits(max_response_bytes=test_case.fixture_contract.max_response_bytes)
+
+    if mock_mode is not None:
+        try:
+            creds = load_runtime_credentials(
+                test_case.identity_a_ref,
+                test_case.identity_b_ref,
+            )
+        except MissingCredentialError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        resolved_mode = MockMode.SECURE if mock_mode == "secure" else MockMode.VULNERABLE_IDOR
+        try:
+            mock_cfg = MockTargetConfig(
+                mode=resolved_mode,
+                token_a=creds.secret_a,
+                token_b=creds.secret_b,
+                resource_a_id=test_case.resource_a_id,
+                resource_b_id=test_case.resource_b_id,
+                marker_a=test_case.marker_a,
+                marker_b=test_case.marker_b,
+                port=test_case.target_port,
+            )
+            with LocalMockServer(mock_cfg) as server:
+                policy = ScopePolicy.from_test_case(
+                    test_case, authorized_mock_port=server.port
+                )
+                with HttpxTransport(scope_policy=policy, limits=limits) as transport:
+                    result = IdorOrchestrator(
+                        scope_policy=policy, transport=transport
+                    ).execute(test_case)
+        except (OSError, ValueError, PolicyViolation) as exc:
+            print(f"Error: unable to execute against bundled local mock: {exc}", file=sys.stderr)
+            return 2
+    else:
+        assert authorized_port is not None
+        try:
+            policy = ScopePolicy.from_test_case(
+                test_case, authorized_mock_port=authorized_port
+            )
+        except PolicyViolation as exc:
+            print(f"Policy rejected: {exc}", file=sys.stderr)
+            return 2
+
+        with HttpxTransport(scope_policy=policy, limits=limits) as transport:
+            result = IdorOrchestrator(
+                scope_policy=policy, transport=transport
+            ).execute(test_case)
+
+    _print_run_summary(result)
+    if result.run.state in (RunState.FAILED, RunState.REJECTED_BY_POLICY):
+        return 2
+    if result.run.state is RunState.INCOMPLETE:
+        return 1
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -191,7 +295,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "validate":
         return _cmd_validate(config_path=args.config)
     if args.command == "run":
-        return _cmd_run(config_path=args.config)
+        return _cmd_run(
+            config_path=args.config,
+            authorized_port=args.authorized_port,
+            mock_mode=args.mock_mode,
+        )
 
     print(
         f"Error: command '{args.command}' requires the Phase 3 evidence store "

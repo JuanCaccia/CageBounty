@@ -126,3 +126,15 @@ class RunRecord(BaseModel):
     @classmethod
     def _validate_timestamps_aware(cls, value: datetime | None) -> datetime | None:
         return _require_aware_datetime(value)
+
+    @model_validator(mode="after")
+    def _validate_state_machine_verdict_invariant(self) -> RunRecord:
+        if (
+            self.state
+            in (RunState.FAILED, RunState.INCOMPLETE, RunState.REJECTED_BY_POLICY)
+            and self.final_verdict is VerdictStatus.CONFIRMED
+        ):
+            raise ValueError(
+                f"Run in state {self.state.value} cannot have final_verdict CONFIRMED"
+            )
+        return self

@@ -43,6 +43,16 @@ _AUTH_SCHEME_BYTES_RE = re.compile(
 )
 _LEADING_AUTH_PREFIX_RE = re.compile(r"^(?:Bearer|Basic|Token)\s+(.+)$", re.IGNORECASE)
 _PCT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+_UNSAFE_UNICODE_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def sanitize_untrusted_text(value: object) -> str:
+    """Strip ANSI escape codes, control chars, BiDi overrides, and line separators."""
+    text = _ANSI_ESCAPE_RE.sub("", str(value))
+    return _UNSAFE_UNICODE_RE.sub(" ", text)
 
 
 class MissingCredentialError(ValueError):

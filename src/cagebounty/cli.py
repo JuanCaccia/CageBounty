@@ -15,6 +15,9 @@ from pathlib import Path
 from uuid import UUID
 
 from cagebounty import __version__
+from cagebounty.ai.containment import AiContainmentEngine
+from cagebounty.ai.interface import SafeAdvisoryReport
+from cagebounty.ai.local_advisor import OfflineDeterministicAdvisor
 from cagebounty.config.loader import ConfigError, compute_config_digest, load_test_case
 from cagebounty.config.schema import TestCase
 from cagebounty.evidence.hashing import INTEGRITY_LIMITATION_NOTE
@@ -29,14 +32,17 @@ from cagebounty.policy.redaction import (
     MissingCredentialError,
     Redactor,
     load_runtime_credentials,
+    sanitize_untrusted_text,
 )
 from cagebounty.policy.scope import PolicyViolation, ScopePolicy
 from cagebounty.reporting.json_report import render_json_report
-from cagebounty.reporting.markdown import render_markdown_report, sanitize_untrusted_text
+from cagebounty.reporting.markdown import render_markdown_report
 from cagebounty.transport.httpx_transport import HttpxTransport
 from cagebounty.transport.interface import TransportLimits
+from cagebounty.verification.verdicts import VerdictStatus
 from cagebounty.workflow.models import RunExecutionResult
 from cagebounty.workflow.orchestrator import IdorOrchestrator
+from cagebounty.workflow.request_builder import build_test_plan
 
 
 def resolve_data_dir(override: Path | None = None) -> Path:
@@ -183,6 +189,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Report format (default: markdown).",
     )
     p_export.add_argument("--output", type=Path, required=True, help="Report output path.")
+    p_export.add_argument(
+        "--ai-advisor",
+        choices=("disabled", "offline"),
+        default="disabled",
+        help="Optional non-authoritative AI commentary mode (default: disabled).",
+    )
     p_export.add_argument(
         "--force",
         action="store_true",
@@ -498,6 +510,7 @@ def _cmd_export(
     fmt: str,
     output: Path,
     force: bool,
+    ai_advisor: str,
     data_dir: Path,
 ) -> int:
     run_id = _parse_uuid(raw_run_id)
@@ -545,10 +558,38 @@ def _cmd_export(
                     file=sys.stderr,
                 )
 
+            advisory: SafeAdvisoryReport | None = None
+            if ai_advisor == "offline":
+                if not integrity.all_valid:
+                    advisory = SafeAdvisoryReport(
+                        ai_enabled=True,
+                        provider_name="offline",
+                        fixed_deterministic_verdict=VerdictStatus.UNRESOLVED,
+                        summary=(
+                            "AI commentary was withheld because run integrity verification "
+                            "failed; deterministic verdict is UNRESOLVED."
+                        ),
+                        warnings=(
+                            "Run integrity check failed; AI provider was not invoked.",
+                        ),
+                    )
+                else:
+                    tc = render_bundle.test_case
+                    advisory_policy = ScopePolicy.from_test_case(
+                        tc, authorized_mock_port=tc.target_port
+                    )
+                    engine = AiContainmentEngine(
+                        advisor=OfflineDeterministicAdvisor(),
+                        scope_policy=advisory_policy,
+                        test_plan=build_test_plan(tc),
+                        enabled=True,
+                    )
+                    advisory = engine.advise_on_run(render_bundle, integrity)
+
             rendered = (
-                render_json_report(render_bundle, integrity)
+                render_json_report(render_bundle, integrity, advisory=advisory)
                 if fmt == "json"
-                else render_markdown_report(render_bundle, integrity)
+                else render_markdown_report(render_bundle, integrity, advisory=advisory)
             )
             _atomic_write_text(output, rendered, force=force, mode=0o600)
             if will_mark_exported:
@@ -630,6 +671,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fmt=args.format,
             output=args.output,
             force=args.force,
+            ai_advisor=args.ai_advisor,
             data_dir=data_dir,
         )
     if args.command == "purge":

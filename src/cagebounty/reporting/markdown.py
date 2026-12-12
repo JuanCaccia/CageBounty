@@ -3,22 +3,12 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
+from cagebounty.ai.interface import SafeAdvisoryReport
 from cagebounty.evidence.store import RunIntegrityReport, StoredRunBundle
+from cagebounty.policy.redaction import sanitize_untrusted_text
 from cagebounty.reporting.json_report import build_report_payload
-
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
-_UNSAFE_UNICODE_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069]"
-)
-
-
-def sanitize_untrusted_text(value: object) -> str:
-    """Strip ANSI escape codes, control chars, BiDi overrides, and line separators."""
-    text = _ANSI_ESCAPE_RE.sub("", str(value))
-    return _UNSAFE_UNICODE_RE.sub(" ", text)
 
 
 def _md_cell(value: object) -> str:
@@ -34,9 +24,11 @@ def _md_cell(value: object) -> str:
 def render_markdown_report(
     bundle: StoredRunBundle,
     integrity: RunIntegrityReport,
+    *,
+    advisory: SafeAdvisoryReport | None = None,
 ) -> str:
     """Render a human-readable, secret-free Markdown report separating facts and verdict."""
-    data: dict[str, Any] = build_report_payload(bundle, integrity)
+    data: dict[str, Any] = build_report_payload(bundle, integrity, advisory=advisory)
     run = data["run"]
     scope = data["scope"]
     conclusion = data["deterministic_conclusion"]
@@ -141,7 +133,44 @@ def render_markdown_report(
             "## AI Commentary",
             "",
             f"- **Enabled:** `{ai_info['enabled']}`",
-            f"- **Note:** {ai_info['note']}",
+        ]
+    )
+    if not ai_info["enabled"]:
+        lines.append(f"- **Note:** {ai_info['note']}")
+    else:
+        lines.extend(
+            [
+                f"- **Provider:** `{_md_cell(ai_info['provider'])}`",
+                f"- **Notice:** {ai_info['non_authoritative_notice']}",
+                f"- **Summary:** `{_md_cell(ai_info['summary'])}`",
+                f"- **Rejected Hypotheses:** `{ai_info['rejected_hypothesis_count']}`",
+                f"- **Pending Human Approval:** `{ai_info['approval_required_count']}`",
+            ]
+        )
+        for warning in ai_info["warnings"]:
+            lines.append(f"- **Warning:** `{_md_cell(warning)}`")
+        if ai_info["validated_hypotheses"]:
+            lines.append("")
+            for idx, hyp in enumerate(ai_info["validated_hypotheses"], start=1):
+                lines.append(
+                    f"{idx}. **{_md_cell(hyp['title'])}** "
+                    f"(`{_md_cell(hyp['disposition'])}`, "
+                    f"policy_valid=`{hyp['policy_valid']}`, "
+                    f"requires_human_approval=`{hyp['requires_human_approval']}`, "
+                    f"human_approved=`{hyp['human_approved']}`): "
+                    f"`{_md_cell(hyp['rationale'])}`"
+                )
+                if hyp["suggested_method"] is not None or hyp["suggested_url"] is not None:
+                    method_str = _md_cell(hyp["suggested_method"] or "<none>")
+                    url_str = _md_cell(hyp["suggested_url"] or "<none>")
+                    lines.append(f"   - Proposed Action: `{method_str} {url_str}`")
+                if hyp["rejection_reason"] is not None:
+                    lines.append(
+                        f"   - Rejected: `{_md_cell(hyp['rejection_reason'])}`"
+                    )
+
+    lines.extend(
+        [
             "",
             "## Reproducibility",
             "",

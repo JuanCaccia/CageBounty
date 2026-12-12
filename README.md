@@ -2,7 +2,7 @@
 
 Evidence-first, local-first security research assistant focused on deterministic Broken Access Control / IDOR verification against a bundled local mock target.
 
-> Status: Phase 3 complete (deterministic core + local `127.0.0.1` mock fixture + constrained `httpx` transport + three-control orchestrator + SQLite/content-addressed redacted evidence store + Markdown/JSON report export; Phase 4 optional AI advisor upcoming).
+> Status: Phase 4 complete (deterministic core + local `127.0.0.1` mock fixture + constrained `httpx` transport + three-control orchestrator + SQLite/content-addressed redacted evidence store + Markdown/JSON report export + optional provider-neutral AI advisor behind deterministic containment).
 
 ## Safety & Integrity Guarantees
 
@@ -10,6 +10,7 @@ Evidence-first, local-first security research assistant focused on deterministic
 - **Hard transport boundaries:** `ScopePolicy` authorizes every request pre-send; `HttpxTransport` disables proxies (`trust_env=False`), redirects (`follow_redirects=False`), cookies, automatic decompression (`iter_raw`), and retries (`retries=0`), verifies the connected peer IP is literally `127.0.0.1:<authorized_port>`, and enforces strict timeouts (`total_timeout`) and bounded streaming reads.
 - **No secret persistence:** Credentials are runtime-only, redaction occurs strictly before storage/hashing, truncated bodies are never written to disk, SHA-256 hashes cover redacted evidence, and SQLite/CLI/reports never contain secrets.
 - **Honest integrity model:** Local SHA-256 hashes detect accidental corruption and inconsistent edits; they do not provide cryptographic tamper-resistance against a local attacker with write access to both artifacts and SQLite, nor do they prove remote server authenticity.
+- **Contained optional AI advisor:** Disabled by default (`--ai-advisor disabled`). When explicitly opted in (`--ai-advisor offline` or a custom `AiAdvisor` wrapped in `AiContainmentEngine`), the advisor receives only redacted, size-bounded data, cannot access sockets/credentials/SQLite or alter deterministic verdicts, and every proposed action passes deterministic `ScopePolicy` + explicit human approval checks.
 
 ## Safe Local Quickstart
 
@@ -35,6 +36,8 @@ uv run cagebounty inspect --run-id <RUN_ID>
 uv run cagebounty verify --run-id <RUN_ID>
 uv run cagebounty export --run-id <RUN_ID> --format markdown --output /tmp/report.md
 uv run cagebounty export --run-id <RUN_ID> --format json --output /tmp/report.json
+# Optional: include clearly separated offline AI commentary (non-authoritative)
+uv run cagebounty export --run-id <RUN_ID> --format markdown --ai-advisor offline --output /tmp/report-ai.md
 uv run cagebounty purge --run-id <RUN_ID> --confirm
 ```
 

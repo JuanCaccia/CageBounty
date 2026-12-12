@@ -3,19 +3,36 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import sqlite3
 import sys
+import tempfile
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
+from uuid import UUID
 
 from cagebounty import __version__
 from cagebounty.config.loader import ConfigError, compute_config_digest, load_test_case
 from cagebounty.config.schema import TestCase
+from cagebounty.evidence.hashing import INTEGRITY_LIMITATION_NOTE
 from cagebounty.evidence.models import RunState
+from cagebounty.evidence.store import (
+    EvidenceStore,
+    EvidenceStoreError,
+    effective_verdict_for_run,
+)
 from cagebounty.fixtures.mock_target import LocalMockServer, MockMode, MockTargetConfig
-from cagebounty.policy.redaction import MissingCredentialError, load_runtime_credentials
+from cagebounty.policy.redaction import (
+    MissingCredentialError,
+    Redactor,
+    load_runtime_credentials,
+)
 from cagebounty.policy.scope import PolicyViolation, ScopePolicy
+from cagebounty.reporting.json_report import render_json_report
+from cagebounty.reporting.markdown import render_markdown_report, sanitize_untrusted_text
 from cagebounty.transport.httpx_transport import HttpxTransport
 from cagebounty.transport.interface import TransportLimits
 from cagebounty.workflow.models import RunExecutionResult
@@ -27,8 +44,56 @@ def resolve_data_dir(override: Path | None = None) -> Path:
     if override is not None:
         return override
     xdg_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
-    base = Path(xdg_data_home) if xdg_data_home else Path.home() / ".local" / "share"
-    return base / "cagebounty"
+    if xdg_data_home and Path(xdg_data_home).is_absolute():
+        return Path(xdg_data_home) / "cagebounty"
+    return Path.home() / ".local" / "share" / "cagebounty"
+
+
+def _parse_uuid(raw: str) -> UUID | None:
+    try:
+        return UUID(raw)
+    except ValueError:
+        return None
+
+
+def _atomic_write_text(
+    output: Path,
+    content: str,
+    *,
+    force: bool,
+    mode: int = 0o600,
+) -> None:
+    """Safely write text without following symlinks and with atomic no-clobber semantics."""
+    if output.is_symlink():
+        raise OSError(f"Refusing to write to symlink target: {output}")
+    if output.exists() and output.is_dir():
+        raise OSError(f"Output path is a directory: {output}")
+    if (output.exists() or output.is_symlink()) and not force:
+        raise FileExistsError(f"{output} already exists. Pass --force to overwrite.")
+    if output.parent.is_symlink():
+        raise OSError(f"Refusing to write inside symlinked parent directory: {output.parent}")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".cagebounty_tmp_", dir=str(output.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, mode)
+        if force:
+            if output.is_symlink():
+                raise OSError(f"Refusing to overwrite symlink target: {output}")
+            os.replace(tmp_path, output)
+        else:
+            os.link(tmp_path, output)
+            tmp_path.unlink(missing_ok=True)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -118,6 +183,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Report format (default: markdown).",
     )
     p_export.add_argument("--output", type=Path, required=True, help="Report output path.")
+    p_export.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite the output report file if it already exists.",
+    )
 
     p_purge = sub.add_parser(
         "purge",
@@ -136,13 +206,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_init(output: Path, port: int, force: bool) -> int:
-    if output.exists() and not force:
-        print(
-            f"Error: {output} already exists. Pass --force to overwrite.",
-            file=sys.stderr,
-        )
-        return 2
-
     try:
         template = TestCase.model_validate(
             {
@@ -165,9 +228,13 @@ def _cmd_init(output: Path, port: int, force: bool) -> int:
         print(f"Error: invalid template parameters: {exc}", file=sys.stderr)
         return 2
 
-    output.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(template.model_dump(mode="json"), indent=2) + "\n"
-    output.write_text(serialized, encoding="utf-8")
+    try:
+        _atomic_write_text(output, serialized, force=force, mode=0o600)
+    except OSError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
     print(f"Initialized local test case at {output} targeting {template.target_origin}")
     return 0
 
@@ -180,20 +247,21 @@ def _cmd_validate(config_path: Path) -> int:
         return 2
 
     digest = compute_config_digest(test_case)
-    print(f"Valid TestCase: {test_case.name}")
+    print(f"Valid TestCase: {sanitize_untrusted_text(test_case.name)}")
     print(f"Target origin : {test_case.target_origin} (MVP 127.0.0.1-only)")
     print(f"Config digest : {digest}")
     return 0
 
 
-def _print_run_summary(result: RunExecutionResult) -> None:
+def _print_run_summary(result: RunExecutionResult, *, data_dir: Path) -> None:
     print(f"Run ID        : {result.run.id}")
     print(f"State         : {result.run.state.value}")
     print(f"Verdict       : {result.verdict.status.value}")
     print(f"Rule ID       : {result.verdict.rule_id}")
     print(f"Reason codes  : {', '.join(result.verdict.reason_codes)}")
+    print(f"Evidence dir  : {data_dir}")
     if result.run.failure_reason is not None:
-        print(f"Failure note  : {result.run.failure_reason}")
+        print(f"Failure note  : {sanitize_untrusted_text(result.run.failure_reason)}")
     for item in result.evidence_items:
         rec = item.record
         status_display = "ERROR" if rec.response_status is None else str(rec.response_status)
@@ -209,6 +277,7 @@ def _cmd_run(
     *,
     authorized_port: int | None,
     mock_mode: str | None,
+    data_dir: Path,
 ) -> int:
     try:
         test_case = load_test_case(config_path)
@@ -239,6 +308,7 @@ def _cmd_run(
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
+        redactor = Redactor(creds.all_secrets)
         resolved_mode = MockMode.SECURE if mock_mode == "secure" else MockMode.VULNERABLE_IDOR
         try:
             mock_cfg = MockTargetConfig(
@@ -251,16 +321,25 @@ def _cmd_run(
                 marker_b=test_case.marker_b,
                 port=test_case.target_port,
             )
-            with LocalMockServer(mock_cfg) as server:
+            with (
+                EvidenceStore(data_dir) as store,
+                LocalMockServer(mock_cfg) as server,
+            ):
                 policy = ScopePolicy.from_test_case(
                     test_case, authorized_mock_port=server.port
                 )
                 with HttpxTransport(scope_policy=policy, limits=limits) as transport:
                     result = IdorOrchestrator(
-                        scope_policy=policy, transport=transport
+                        scope_policy=policy,
+                        transport=transport,
+                        evidence_store=store,
                     ).execute(test_case)
-        except (OSError, ValueError, PolicyViolation) as exc:
-            print(f"Error: unable to execute against bundled local mock: {exc}", file=sys.stderr)
+        except (OSError, ValueError, PolicyViolation, EvidenceStoreError, sqlite3.Error) as exc:
+            safe_msg = sanitize_untrusted_text(redactor.redact_text(str(exc)))
+            print(
+                f"Error: unable to execute against bundled local mock: {safe_msg}",
+                file=sys.stderr,
+            )
             return 2
     else:
         assert authorized_port is not None
@@ -272,12 +351,22 @@ def _cmd_run(
             print(f"Policy rejected: {exc}", file=sys.stderr)
             return 2
 
-        with HttpxTransport(scope_policy=policy, limits=limits) as transport:
-            result = IdorOrchestrator(
-                scope_policy=policy, transport=transport
-            ).execute(test_case)
+        try:
+            with (
+                EvidenceStore(data_dir) as store,
+                HttpxTransport(scope_policy=policy, limits=limits) as transport,
+            ):
+                result = IdorOrchestrator(
+                    scope_policy=policy,
+                    transport=transport,
+                    evidence_store=store,
+                ).execute(test_case)
+        except (OSError, EvidenceStoreError, sqlite3.Error) as exc:
+            safe_msg = sanitize_untrusted_text(Redactor().redact_text(str(exc)))
+            print(f"Error: unable to persist or execute run: {safe_msg}", file=sys.stderr)
+            return 2
 
-    _print_run_summary(result)
+    _print_run_summary(result, data_dir=data_dir)
     if result.run.state in (RunState.FAILED, RunState.REJECTED_BY_POLICY):
         return 2
     if result.run.state is RunState.INCOMPLETE:
@@ -285,10 +374,238 @@ def _cmd_run(
     return 0
 
 
+def _cmd_runs(*, data_dir: Path) -> int:
+    try:
+        with EvidenceStore(data_dir) as store:
+            summaries = store.list_runs()
+    except (EvidenceStoreError, sqlite3.Error, OSError, ValueError) as exc:
+        print(f"Error: {sanitize_untrusted_text(exc)}", file=sys.stderr)
+        return 2
+
+    if not summaries:
+        print(f"No recorded local runs in {data_dir}.")
+        return 0
+
+    for item in summaries:
+        verdict_str = "NONE" if item.run.final_verdict is None else item.run.final_verdict.value
+        name_safe = sanitize_untrusted_text(item.test_case_name)
+        origin_safe = sanitize_untrusted_text(item.target_origin)
+        print(
+            f"{item.run.id}  {item.run.state.value:<18}  {verdict_str:<10}  "
+            f"{item.run.started_at.isoformat()}  {origin_safe}  {name_safe}"
+        )
+    return 0
+
+
+def _cmd_inspect(raw_run_id: str, *, data_dir: Path) -> int:
+    run_id = _parse_uuid(raw_run_id)
+    if run_id is None:
+        print(f"Error: invalid UUID for --run-id: {raw_run_id!r}", file=sys.stderr)
+        return 2
+
+    try:
+        with EvidenceStore(data_dir) as store:
+            bundle, integrity = store.load_and_verify_run(run_id)
+    except (EvidenceStoreError, sqlite3.Error, OSError, ValueError) as exc:
+        print(f"Error: {sanitize_untrusted_text(exc)}", file=sys.stderr)
+        return 2
+
+    redactor = Redactor()
+    if bundle is None:
+        print(f"Run ID        : {run_id}")
+        print("Verdict       : UNRESOLVED (IDOR-UNRESOLVED-INTEGRITY)")
+        print("Integrity     : CORRUPT (stored run or test-case metadata failed validation)")
+        return 1
+
+    effective = effective_verdict_for_run(bundle, integrity)
+    check_by_id = {c.evidence_id: c for c in integrity.checks}
+
+    print(f"Run ID        : {bundle.run.id}")
+    print(f"Test Case     : {sanitize_untrusted_text(bundle.test_case.name)}")
+    print(f"Target Origin : {bundle.test_case.target_origin}")
+    print(f"State         : {bundle.run.state.value}")
+    print(f"Verdict       : {effective.status.value} ({effective.rule_id})")
+    print(f"Integrity     : {'VALID' if integrity.all_valid else 'CORRUPT'}")
+    if not integrity.verdict_valid:
+        print(f"Verdict Check : CORRUPT ({sanitize_untrusted_text(integrity.verdict_reason)})")
+    print(f"Config Digest : {bundle.run.config_digest}")
+    if bundle.run.failure_reason is not None:
+        safe_reason = sanitize_untrusted_text(redactor.redact_text(bundle.run.failure_reason))
+        print(f"Failure Note  : {safe_reason}")
+
+    for item in bundle.evidence_items:
+        rec = item.record
+        check = check_by_id.get(str(rec.id))
+        integ_str = "VALID" if (check is not None and check.valid) else "CORRUPT"
+        status_str = "ERROR" if rec.response_status is None else str(rec.response_status)
+        req_url = sanitize_untrusted_text(redactor.redact_text(rec.request_url_redacted))
+        req_hdrs = redactor.redact_request_headers(rec.request_headers_redacted)
+        resp_hdrs = redactor.redact_response_headers(rec.response_headers_redacted)
+        req_hdrs_text = sanitize_untrusted_text(json.dumps(req_hdrs, sort_keys=True))
+        resp_hdrs_text = sanitize_untrusted_text(json.dumps(resp_hdrs, sort_keys=True))
+        print(
+            f"\n[{rec.sequence_number}] {rec.control_type.value} "
+            f"({rec.request_method} {req_url})"
+        )
+        print(f"  Status           : {status_str} (truncated={rec.response_truncated})")
+        print(f"  Duration         : {rec.duration_ms} ms")
+        print(f"  Request Headers  : {req_hdrs_text}")
+        print(f"  Response Headers : {resp_hdrs_text}")
+        print(f"  Body Digest      : {rec.response_body_digest or 'None'}")
+        print(f"  Record Digest    : {rec.record_digest}")
+        reason_suffix = (
+            "" if check is None else f" ({sanitize_untrusted_text(check.reason)})"
+        )
+        print(f"  Integrity        : {integ_str}{reason_suffix}")
+        if rec.transport_error is not None:
+            safe_err = sanitize_untrusted_text(redactor.redact_text(rec.transport_error))
+            print(f"  Transport Error  : {safe_err}")
+
+    return 0 if integrity.all_valid else 1
+
+
+def _cmd_verify(raw_run_id: str, *, data_dir: Path) -> int:
+    run_id = _parse_uuid(raw_run_id)
+    if run_id is None:
+        print(f"Error: invalid UUID for --run-id: {raw_run_id!r}", file=sys.stderr)
+        return 2
+
+    try:
+        with EvidenceStore(data_dir) as store:
+            report = store.verify_run_integrity(run_id)
+    except (EvidenceStoreError, sqlite3.Error, OSError, ValueError) as exc:
+        print(f"Error: {sanitize_untrusted_text(exc)}", file=sys.stderr)
+        return 2
+
+    print(f"Run ID        : {report.run_id}")
+    print(f"Config Digest : {'VALID' if report.config_digest_valid else 'CORRUPT'}")
+    verdict_state = "VALID" if report.verdict_valid else "CORRUPT"
+    print(f"Verdict Check : {verdict_state} ({sanitize_untrusted_text(report.verdict_reason)})")
+    print(f"Overall       : {'VALID' if report.all_valid else 'CORRUPT'}")
+    for check in report.checks:
+        state_str = "VALID" if check.valid else "CORRUPT"
+        print(
+            f"  {check.control_type:<14} {check.evidence_id}  "
+            f"{state_str:<7}  {sanitize_untrusted_text(check.reason)}"
+        )
+    print(f"Note: {INTEGRITY_LIMITATION_NOTE}")
+    return 0 if report.all_valid else 1
+
+
+def _cmd_export(
+    raw_run_id: str,
+    *,
+    fmt: str,
+    output: Path,
+    force: bool,
+    data_dir: Path,
+) -> int:
+    run_id = _parse_uuid(raw_run_id)
+    if run_id is None:
+        print(f"Error: invalid UUID for --run-id: {raw_run_id!r}", file=sys.stderr)
+        return 2
+
+    if output.is_symlink():
+        print(f"Error: refusing to write report to symlink target: {output}", file=sys.stderr)
+        return 2
+    if output.exists() and not force:
+        print(
+            f"Error: {output} already exists. Pass --force to overwrite.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        with EvidenceStore(data_dir) as store:
+            bundle, integrity = store.load_and_verify_run(run_id)
+            if bundle is None:
+                print(
+                    f"Error: stored run or test-case metadata for {run_id} is corrupted "
+                    "and cannot be rendered.",
+                    file=sys.stderr,
+                )
+                return 1
+
+            will_mark_exported = (
+                integrity.all_valid and bundle.run.state is RunState.EVALUATED
+            )
+            render_bundle = (
+                replace(
+                    bundle,
+                    run=bundle.run.model_copy(update={"state": RunState.EXPORTED}),
+                )
+                if will_mark_exported
+                else bundle
+            )
+
+            if not integrity.all_valid:
+                print(
+                    "Warning: evidence integrity verification failed; "
+                    "exported verdict forced to UNRESOLVED.",
+                    file=sys.stderr,
+                )
+
+            rendered = (
+                render_json_report(render_bundle, integrity)
+                if fmt == "json"
+                else render_markdown_report(render_bundle, integrity)
+            )
+            _atomic_write_text(output, rendered, force=force, mode=0o600)
+            if will_mark_exported:
+                store.mark_exported(run_id)
+    except (EvidenceStoreError, sqlite3.Error, OSError, ValueError) as exc:
+        print(f"Error: {sanitize_untrusted_text(exc)}", file=sys.stderr)
+        return 2
+
+    print(f"Exported {fmt} report for run {run_id} to {output}")
+    return 0 if integrity.all_valid else 1
+
+
+def _cmd_purge(
+    *,
+    raw_run_id: str | None,
+    purge_all: bool,
+    confirm: bool,
+    data_dir: Path,
+) -> int:
+    target_desc = "ALL local evidence" if purge_all else f"run {raw_run_id}"
+    print(f"Selected purge target: {target_desc} in {data_dir}", file=sys.stderr)
+
+    if not confirm:
+        print(
+            "Error: purge requires explicit --confirm to delete local evidence.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        with EvidenceStore(data_dir) as store:
+            if purge_all:
+                deleted = store.purge_all(confirmed=True)
+                print(f"Purged all local evidence ({deleted} run(s) removed) from {data_dir}.")
+                return 0
+
+            assert raw_run_id is not None
+            run_id = _parse_uuid(raw_run_id)
+            if run_id is None:
+                print(f"Error: invalid UUID for --run-id: {raw_run_id!r}", file=sys.stderr)
+                return 2
+            removed = store.purge_run(run_id, confirmed=True)
+            if not removed:
+                print(f"Error: run not found: {run_id}", file=sys.stderr)
+                return 2
+            print(f"Purged run {run_id} from {data_dir}.")
+            return 0
+    except (EvidenceStoreError, sqlite3.Error, OSError, ValueError) as exc:
+        print(f"Error: {sanitize_untrusted_text(exc)}", file=sys.stderr)
+        return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning an integer exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    data_dir = resolve_data_dir(args.data_dir)
 
     if args.command == "init":
         return _cmd_init(output=args.output, port=args.port, force=args.force)
@@ -299,13 +616,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             config_path=args.config,
             authorized_port=args.authorized_port,
             mock_mode=args.mock_mode,
+            data_dir=data_dir,
+        )
+    if args.command == "runs":
+        return _cmd_runs(data_dir=data_dir)
+    if args.command == "inspect":
+        return _cmd_inspect(args.run_id, data_dir=data_dir)
+    if args.command == "verify":
+        return _cmd_verify(args.run_id, data_dir=data_dir)
+    if args.command == "export":
+        return _cmd_export(
+            args.run_id,
+            fmt=args.format,
+            output=args.output,
+            force=args.force,
+            data_dir=data_dir,
+        )
+    if args.command == "purge":
+        return _cmd_purge(
+            raw_run_id=args.run_id,
+            purge_all=args.all,
+            confirm=args.confirm,
+            data_dir=data_dir,
         )
 
-    print(
-        f"Error: command '{args.command}' requires the Phase 3 evidence store "
-        f"(data dir: {resolve_data_dir(args.data_dir)}).",
-        file=sys.stderr,
-    )
     return 2
 
 

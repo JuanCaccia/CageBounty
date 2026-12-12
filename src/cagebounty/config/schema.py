@@ -118,6 +118,8 @@ class TestCase(BaseModel):
     @field_validator("name")
     @classmethod
     def _check_name(cls, value: str) -> str:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("name must not contain control characters")
         stripped = value.strip()
         if not stripped:
             raise ValueError("name must not be blank")

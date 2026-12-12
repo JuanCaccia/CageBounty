@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import sqlite3
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -10,6 +12,7 @@ from cagebounty import __version__
 from cagebounty.config.schema import TestCase
 from cagebounty.evidence.hashing import create_evidence_record
 from cagebounty.evidence.models import RunRecord, RunState
+from cagebounty.evidence.store import EvidenceStore, EvidenceStoreError
 from cagebounty.policy.redaction import (
     MissingCredentialError,
     Redactor,
@@ -30,7 +33,9 @@ class IdorOrchestrator:
     - Freezes the plan before execution and never invents additional requests.
     - Requires both identity_a_ref and identity_b_ref at runtime before any request.
     - Authorizes every request through ScopePolicy immediately before Transport.send().
-    - Redacts all secrets strictly before EvidenceRecord creation and SHA-256 hashing.
+    - Redacts all secrets strictly before EvidenceRecord creation, hashing, or persistence.
+    - Discards truncated bodies (prevents partial-secret leakage across truncation boundary).
+    - Atomically persists terminal RunRecord + VerdictResult even on unexpected failures.
     - Never allows a failed, incomplete, or policy-rejected run to become CONFIRMED.
     """
 
@@ -40,10 +45,17 @@ class IdorOrchestrator:
         scope_policy: ScopePolicy,
         transport: Transport,
         verifier: IdorVerifier | None = None,
+        evidence_store: EvidenceStore | None = None,
     ) -> None:
         self._scope_policy = scope_policy
         self._transport = transport
         self._verifier = IdorVerifier() if verifier is None else verifier
+        self._evidence_store = evidence_store
+
+    def _persist_final(self, run: RunRecord, verdict: VerdictResult) -> None:
+        if self._evidence_store is None:
+            return
+        self._evidence_store.finalize_run(run, verdict)
 
     def execute(
         self,
@@ -55,6 +67,18 @@ class IdorOrchestrator:
         run_id = uuid4()
         started_at = datetime.now(UTC)
         test_plan = build_test_plan(test_case)
+
+        initial_run = RunRecord(
+            id=run_id,
+            test_case_id=test_case.id,
+            state=RunState.CONFIG_VALIDATED,
+            started_at=started_at,
+            software_version=__version__,
+            config_digest=test_plan.config_digest,
+        )
+        if self._evidence_store is not None:
+            self._evidence_store.save_test_case(test_case)
+            self._evidence_store.create_run(initial_run)
 
         # Preflight 1: resolve both runtime identities (FR-03, ADR-0003).
         try:
@@ -72,17 +96,15 @@ class IdorOrchestrator:
                 reason_codes=("MISSING_OR_INVALID_CREDENTIALS",),
                 verifier_version=VERIFIER_VERSION,
             )
-            run = RunRecord(
-                id=run_id,
-                test_case_id=test_case.id,
-                state=RunState.FAILED,
-                started_at=started_at,
-                finished_at=datetime.now(UTC),
-                software_version=__version__,
-                config_digest=test_plan.config_digest,
-                final_verdict=VerdictStatus.UNRESOLVED,
-                failure_reason=str(exc),
+            run = initial_run.model_copy(
+                update={
+                    "state": RunState.FAILED,
+                    "finished_at": datetime.now(UTC),
+                    "final_verdict": VerdictStatus.UNRESOLVED,
+                    "failure_reason": str(exc),
+                }
             )
+            self._persist_final(run, verdict)
             return RunExecutionResult(
                 run=run,
                 test_plan=test_plan,
@@ -90,133 +112,184 @@ class IdorOrchestrator:
                 verdict=verdict,
             )
 
+        if self._evidence_store is not None:
+            self._evidence_store.update_run(
+                initial_run.model_copy(update={"state": RunState.RUNNING})
+            )
+
         redactor = Redactor(credentials.all_secrets)
         collected: list[EvidenceItem] = []
+        max_body_bytes = test_case.fixture_contract.max_response_bytes
 
-        # Execute each planned control sequentially (1 request per control, zero retries).
-        for control in test_plan.controls:
-            intent = build_request_intent(control, credentials)
-            try:
-                authorized = self._scope_policy.authorize(intent)
-                response = self._transport.send(authorized)
-            except PolicyViolation as exc:
-                sanitized_reason = redactor.redact_text(str(exc))
-                evidence_tuple = tuple(collected)
-                verdict = VerdictResult(
+        try:
+            # Execute each planned control sequentially (1 request per control, zero retries).
+            for control in test_plan.controls:
+                intent = build_request_intent(control, credentials)
+                try:
+                    authorized = self._scope_policy.authorize(intent)
+                    response = self._transport.send(authorized)
+                except PolicyViolation as exc:
+                    sanitized_reason = redactor.redact_text(str(exc))
+                    evidence_tuple = tuple(collected)
+                    verdict = VerdictResult(
+                        run_id=run_id,
+                        status=VerdictStatus.UNRESOLVED,
+                        rule_id="IDOR-UNRESOLVED-POLICY-REJECTED",
+                        evidence_ids=tuple(item.record.id for item in evidence_tuple),
+                        reason_codes=("POLICY_VIOLATION",),
+                        verifier_version=VERIFIER_VERSION,
+                    )
+                    run = initial_run.model_copy(
+                        update={
+                            "state": RunState.REJECTED_BY_POLICY,
+                            "finished_at": datetime.now(UTC),
+                            "final_verdict": VerdictStatus.UNRESOLVED,
+                            "failure_reason": sanitized_reason,
+                        }
+                    )
+                    self._persist_final(run, verdict)
+                    return RunExecutionResult(
+                        run=run,
+                        test_plan=test_plan,
+                        evidence_items=evidence_tuple,
+                        verdict=verdict,
+                    )
+
+                # Strictly redact BEFORE evidence construction, hashing, or storage (ADR-0004).
+                request_url_redacted = redactor.redact_text(authorized.url)
+                request_headers_redacted = redactor.redact_request_headers(authorized.headers)
+                response_headers_redacted = redactor.redact_response_headers(response.headers)
+                redacted_body = (
+                    None if response.body is None else redactor.redact_bytes(response.body)
+                )
+                sanitized_error = (
+                    None if response.error is None else redactor.redact_text(response.error)
+                )
+
+                # Discard truncated or post-redaction oversized bodies unconditionally so a secret
+                # straddling the truncation boundary is never retained or persisted.
+                effective_truncated = response.truncated or (
+                    redacted_body is not None and len(redacted_body) > max_body_bytes
+                )
+                body_location: str | None = None
+                stored_body: bytes | None = None if effective_truncated else redacted_body
+
+                if self._evidence_store is not None and stored_body is not None:
+                    body_location = self._evidence_store.store_body_artifact(
+                        stored_body, max_bytes=max_body_bytes
+                    )
+
+                record = create_evidence_record(
                     run_id=run_id,
-                    status=VerdictStatus.UNRESOLVED,
-                    rule_id="IDOR-UNRESOLVED-POLICY-REJECTED",
-                    evidence_ids=tuple(item.record.id for item in evidence_tuple),
-                    reason_codes=("POLICY_VIOLATION",),
-                    verifier_version=VERIFIER_VERSION,
+                    control_type=control.control_type,
+                    sequence_number=control.sequence_number,
+                    request_method=authorized.method,
+                    request_url_redacted=request_url_redacted,
+                    request_headers_redacted=request_headers_redacted,
+                    response_status=response.status_code,
+                    response_headers_redacted=response_headers_redacted,
+                    response_body_location=body_location,
+                    response_body_bytes=stored_body,
+                    started_at=response.started_at,
+                    duration_ms=response.duration_ms,
+                    response_truncated=effective_truncated,
+                    transport_error=sanitized_error,
                 )
-                run = RunRecord(
-                    id=run_id,
-                    test_case_id=test_case.id,
-                    state=RunState.REJECTED_BY_POLICY,
-                    started_at=started_at,
-                    finished_at=datetime.now(UTC),
-                    software_version=__version__,
-                    config_digest=test_plan.config_digest,
-                    final_verdict=VerdictStatus.UNRESOLVED,
-                    failure_reason=sanitized_reason,
-                )
-                return RunExecutionResult(
-                    run=run,
-                    test_plan=test_plan,
-                    evidence_items=evidence_tuple,
-                    verdict=verdict,
+                if self._evidence_store is not None:
+                    self._evidence_store.append_evidence(record)
+                collected.append(EvidenceItem(record=record, body_bytes=stored_body))
+
+            if self._evidence_store is not None:
+                self._evidence_store.update_run(
+                    initial_run.model_copy(update={"state": RunState.EVIDENCE_COMPLETE})
                 )
 
-            # Strictly redact BEFORE evidence construction and SHA-256 hashing (ADR-0004).
-            request_url_redacted = redactor.redact_text(authorized.url)
-            request_headers_redacted = redactor.redact_request_headers(authorized.headers)
-            response_headers_redacted = redactor.redact_response_headers(response.headers)
-            redacted_body = (
-                None if response.body is None else redactor.redact_bytes(response.body)
-            )
-            sanitized_error = (
-                None if response.error is None else redactor.redact_text(response.error)
-            )
+            evidence_tuple = tuple(collected)
+            verdict = self._verifier.evaluate(run_id, test_case, evidence_tuple)
 
-            record = create_evidence_record(
+            has_transport_failure = any(
+                item.record.transport_error is not None
+                or item.record.response_truncated
+                or item.record.response_status is None
+                for item in evidence_tuple
+            )
+            if has_transport_failure:
+                final_state = RunState.INCOMPLETE
+                failure_reason: str | None = "; ".join(
+                    reason
+                    for reason in (
+                        *(
+                            f"{item.record.control_type.value}: {item.record.transport_error}"
+                            for item in evidence_tuple
+                            if item.record.transport_error is not None
+                        ),
+                        *(
+                            f"{item.record.control_type.value}: response truncated"
+                            for item in evidence_tuple
+                            if item.record.response_truncated
+                        ),
+                        *(
+                            f"{item.record.control_type.value}: missing response status"
+                            for item in evidence_tuple
+                            if item.record.response_status is None
+                            and item.record.transport_error is None
+                        ),
+                    )
+                )
+                # State-machine invariant (ARCHITECTURE.md §6): incomplete run must be UNRESOLVED.
+                if verdict.status is not VerdictStatus.UNRESOLVED:  # pragma: no cover
+                    verdict = VerdictResult(
+                        run_id=run_id,
+                        status=VerdictStatus.UNRESOLVED,
+                        rule_id="IDOR-UNRESOLVED-INCOMPLETE-RUN",
+                        evidence_ids=verdict.evidence_ids,
+                        reason_codes=("INCOMPLETE_RUN_MUST_BE_UNRESOLVED",),
+                        verifier_version=VERIFIER_VERSION,
+                    )
+            else:
+                final_state = RunState.EVALUATED
+                failure_reason = None
+
+            run = initial_run.model_copy(
+                update={
+                    "state": final_state,
+                    "finished_at": datetime.now(UTC),
+                    "final_verdict": verdict.status,
+                    "failure_reason": failure_reason,
+                }
+            )
+            self._persist_final(run, verdict)
+            return RunExecutionResult(
+                run=run,
+                test_plan=test_plan,
+                evidence_items=evidence_tuple,
+                verdict=verdict,
+            )
+        except Exception as exc:
+            # Fail closed on any unexpected mid-run error: redact, finalize as FAILED/UNRESOLVED.
+            sanitized_exc = redactor.redact_text(f"{type(exc).__name__}: {exc}")
+            evidence_tuple = tuple(collected)
+            verdict = VerdictResult(
                 run_id=run_id,
-                control_type=control.control_type,
-                sequence_number=control.sequence_number,
-                request_method=authorized.method,
-                request_url_redacted=request_url_redacted,
-                request_headers_redacted=request_headers_redacted,
-                response_status=response.status_code,
-                response_headers_redacted=response_headers_redacted,
-                response_body_location=None,
-                response_body_bytes=redacted_body,
-                started_at=response.started_at,
-                duration_ms=response.duration_ms,
-                response_truncated=response.truncated,
-                transport_error=sanitized_error,
+                status=VerdictStatus.UNRESOLVED,
+                rule_id="IDOR-UNRESOLVED-RUNTIME-ERROR",
+                evidence_ids=tuple(item.record.id for item in evidence_tuple),
+                reason_codes=("UNEXPECTED_RUNTIME_ERROR",),
+                verifier_version=VERIFIER_VERSION,
             )
-            collected.append(EvidenceItem(record=record, body_bytes=redacted_body))
-
-        evidence_tuple = tuple(collected)
-        verdict = self._verifier.evaluate(run_id, test_case, evidence_tuple)
-
-        has_transport_failure = any(
-            item.record.transport_error is not None
-            or item.record.response_truncated
-            or item.record.response_status is None
-            for item in evidence_tuple
-        )
-        if has_transport_failure:
-            final_state = RunState.INCOMPLETE
-            failure_reason: str | None = "; ".join(
-                reason
-                for reason in (
-                    *(
-                        f"{item.record.control_type.value}: {item.record.transport_error}"
-                        for item in evidence_tuple
-                        if item.record.transport_error is not None
-                    ),
-                    *(
-                        f"{item.record.control_type.value}: response truncated"
-                        for item in evidence_tuple
-                        if item.record.response_truncated
-                    ),
-                    *(
-                        f"{item.record.control_type.value}: missing response status"
-                        for item in evidence_tuple
-                        if item.record.response_status is None
-                        and item.record.transport_error is None
-                    ),
-                )
+            run = initial_run.model_copy(
+                update={
+                    "state": RunState.FAILED,
+                    "finished_at": datetime.now(UTC),
+                    "final_verdict": VerdictStatus.UNRESOLVED,
+                    "failure_reason": sanitized_exc,
+                }
             )
-            # State-machine invariant (ARCHITECTURE.md §6): incomplete run must be UNRESOLVED.
-            if verdict.status is not VerdictStatus.UNRESOLVED:  # pragma: no cover
-                verdict = VerdictResult(
-                    run_id=run_id,
-                    status=VerdictStatus.UNRESOLVED,
-                    rule_id="IDOR-UNRESOLVED-INCOMPLETE-RUN",
-                    evidence_ids=verdict.evidence_ids,
-                    reason_codes=("INCOMPLETE_RUN_MUST_BE_UNRESOLVED",),
-                    verifier_version=VERIFIER_VERSION,
-                )
-        else:
-            final_state = RunState.EVALUATED
-            failure_reason = None
-
-        run = RunRecord(
-            id=run_id,
-            test_case_id=test_case.id,
-            state=final_state,
-            started_at=started_at,
-            finished_at=datetime.now(UTC),
-            software_version=__version__,
-            config_digest=test_plan.config_digest,
-            final_verdict=verdict.status,
-            failure_reason=failure_reason,
-        )
-        return RunExecutionResult(
-            run=run,
-            test_plan=test_plan,
-            evidence_items=evidence_tuple,
-            verdict=verdict,
-        )
+            with contextlib.suppress(EvidenceStoreError, sqlite3.Error, OSError):
+                self._persist_final(run, verdict)
+            return RunExecutionResult(
+                run=run,
+                test_plan=test_plan,
+                evidence_items=evidence_tuple,
+                verdict=verdict,
+            )

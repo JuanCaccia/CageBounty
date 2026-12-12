@@ -234,8 +234,8 @@ def test_e2e_oversized_response_is_truncated_and_forces_unresolved() -> None:
     assert result.verdict.status is VerdictStatus.UNRESOLVED
     cross = result.evidence_items[2]
     assert cross.record.response_truncated is True
-    assert cross.body_bytes is not None
-    assert len(cross.body_bytes) == 4096
+    assert cross.body_bytes is None
+    assert cross.record.response_body_digest is None
     assert verify_evidence_record(cross.record, body_bytes=cross.body_bytes)
 
 
@@ -306,6 +306,7 @@ def test_cli_run_with_bundled_mock_modes_and_port_authorization(
     assert main(["init", "--output", str(config_file), "--port", str(port)]) == 0
     capsys.readouterr()
 
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("CAGEBOUNTY_TOKEN_A", _TOKEN_A)
     monkeypatch.setenv("CAGEBOUNTY_TOKEN_B", _TOKEN_B)
 
@@ -460,6 +461,7 @@ def test_e2e_connection_refused_and_cli_authorized_port_paths(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("CAGEBOUNTY_TOKEN_A", _TOKEN_A)
     monkeypatch.setenv("CAGEBOUNTY_TOKEN_B", _TOKEN_B)
 

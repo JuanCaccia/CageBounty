@@ -88,13 +88,38 @@ def test_cli_validate_and_run_and_phase3_stubs(
     run_err = capsys.readouterr().err
     assert "Selected local target: http://127.0.0.1:8765" in run_err
 
-    # Phase 3 stubs exit nonzero cleanly
-    assert main(["runs"]) != 0
-    assert main(["inspect", "--run-id", "11111111-1111-4111-8111-111111111111"]) != 0
-    assert main(["verify", "--run-id", "11111111-1111-4111-8111-111111111111"]) != 0
+    # Phase 3 commands on an empty isolated data dir
+    data_dir = tmp_path / "isolated_data"
+    assert main(["--data-dir", str(data_dir), "runs"]) == 0
     assert (
         main(
             [
+                "--data-dir",
+                str(data_dir),
+                "inspect",
+                "--run-id",
+                "11111111-1111-4111-8111-111111111111",
+            ]
+        )
+        == 2
+    )
+    assert (
+        main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "verify",
+                "--run-id",
+                "11111111-1111-4111-8111-111111111111",
+            ]
+        )
+        == 2
+    )
+    assert (
+        main(
+            [
+                "--data-dir",
+                str(data_dir),
                 "export",
                 "--run-id",
                 "11111111-1111-4111-8111-111111111111",
@@ -102,9 +127,10 @@ def test_cli_validate_and_run_and_phase3_stubs(
                 str(tmp_path / "out.md"),
             ]
         )
-        != 0
+        == 2
     )
-    assert main(["purge", "--all", "--confirm"]) != 0
+    assert main(["--data-dir", str(data_dir), "purge", "--all"]) == 2
+    assert main(["--data-dir", str(data_dir), "purge", "--all", "--confirm"]) == 0
 
 
 def test_ai_advisor_stub_and_containment_constraints() -> None:

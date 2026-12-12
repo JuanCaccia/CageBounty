@@ -12,6 +12,9 @@ from urllib.parse import quote, quote_plus
 
 REDACTED_PLACEHOLDER = "[REDACTED]"
 MIN_SECRET_LENGTH = 4
+MAX_STORED_HEADERS = 64
+MAX_HEADER_NAME_CHARS = 256
+MAX_HEADER_VALUE_CHARS = 1024
 
 SAFE_REQUEST_HEADERS = frozenset({"accept", "content-type", "user-agent"})
 SAFE_RESPONSE_HEADERS = frozenset(
@@ -199,17 +202,45 @@ class Redactor:
     ) -> dict[str, str]:
         items = headers.items() if isinstance(headers, Mapping) else headers
         redacted: dict[str, str] = {}
+        overflowed = False
         for name, value in items:
             raw_key = name.strip().lower()
-            key = self._scrub_header_name(raw_key)
-            if raw_key in ALWAYS_REDACTED_HEADERS or raw_key not in safe_allowlist:
+            is_sensitive = raw_key in ALWAYS_REDACTED_HEADERS
+            is_safe = raw_key in safe_allowlist and not is_sensitive
+            key = self._scrub_header_name(raw_key)[:MAX_HEADER_NAME_CHARS]
+            if not key:
+                continue
+            # Always keep safe allowlisted and known sensitive headers; cap arbitrary extras.
+            if key not in redacted and len(redacted) >= MAX_STORED_HEADERS:
+                if not (is_safe or is_sensitive):
+                    overflowed = True
+                    continue
+                # Evict one arbitrary non-safe/non-sensitive header if needed to preserve safe ones.
+                evictable = next(
+                    (
+                        k
+                        for k in redacted
+                        if k not in safe_allowlist and k not in ALWAYS_REDACTED_HEADERS
+                    ),
+                    None,
+                )
+                if evictable is not None:
+                    del redacted[evictable]
+                    overflowed = True
+                else:
+                    overflowed = True
+                    continue
+            if not is_safe:
                 redacted[key] = REDACTED_PLACEHOLDER
             else:
-                cleaned = self.redact_text(value)
+                cleaned = self.redact_text(value)[:MAX_HEADER_VALUE_CHARS]
                 if key in redacted:
-                    redacted[key] = f"{redacted[key]}, {cleaned}"
+                    combined = f"{redacted[key]}, {cleaned}"
+                    redacted[key] = combined[:MAX_HEADER_VALUE_CHARS]
                 else:
                     redacted[key] = cleaned
+        if overflowed:
+            redacted["_headers_truncated"] = "[TRUNCATED]"
         return redacted
 
     def redact_request_headers(

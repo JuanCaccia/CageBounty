@@ -1,0 +1,213 @@
+"""Runtime credential resolution and pre-storage redaction (FR-03, FR-06, ADR-0004)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from urllib.parse import quote, quote_plus
+
+REDACTED_PLACEHOLDER = "[REDACTED]"
+MIN_SECRET_LENGTH = 4
+
+SAFE_REQUEST_HEADERS = frozenset({"accept", "content-type", "user-agent"})
+SAFE_RESPONSE_HEADERS = frozenset(
+    {"content-type", "content-length", "date", "cache-control", "etag"}
+)
+ALWAYS_REDACTED_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-auth-token",
+        "x-csrf-token",
+        "x-session-id",
+    }
+)
+
+_AUTH_SCHEME_RE = re.compile(
+    r"\b(Bearer|Basic|Token)\s+[^\s\"'<>(),;\\]+",
+    re.IGNORECASE,
+)
+_AUTH_SCHEME_BYTES_RE = re.compile(
+    rb"\b(Bearer|Basic|Token)\s+[^\s\"'<>(),;\\]+",
+    re.IGNORECASE,
+)
+_LEADING_AUTH_PREFIX_RE = re.compile(r"^(?:Bearer|Basic|Token)\s+(.+)$", re.IGNORECASE)
+_PCT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
+
+
+class MissingCredentialError(ValueError):
+    """Raised when runtime test credentials are missing, malformed, or indistinct."""
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeCredentials:
+    """In-memory runtime credentials for synthetic identities A and B (never persisted)."""
+
+    identity_a_ref: str
+    identity_b_ref: str
+    secret_a: str = field(repr=False)
+    secret_b: str = field(repr=False)
+
+    def __str__(self) -> str:
+        return (
+            f"RuntimeCredentials(identity_a_ref={self.identity_a_ref!r}, "
+            f"identity_b_ref={self.identity_b_ref!r}, secrets={REDACTED_PLACEHOLDER})"
+        )
+
+    @property
+    def all_secrets(self) -> tuple[str, str]:
+        return (self.secret_a, self.secret_b)
+
+
+def _validate_secret_value(ref_name: str, value: str | None) -> str:
+    if value is None or not value.strip():
+        raise MissingCredentialError(
+            f"Required runtime credential environment variable {ref_name!r} is missing or empty"
+        )
+    if value != value.strip():
+        raise MissingCredentialError(
+            f"Runtime credential {ref_name!r} must not have leading or trailing whitespace"
+        )
+    if len(value) < MIN_SECRET_LENGTH:
+        raise MissingCredentialError(
+            f"Runtime credential {ref_name!r} must be at least {MIN_SECRET_LENGTH} characters"
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise MissingCredentialError(
+            f"Runtime credential {ref_name!r} contains forbidden control characters"
+        )
+    return value
+
+
+def load_runtime_credentials(
+    identity_a_ref: str,
+    identity_b_ref: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> RuntimeCredentials:
+    """Resolve both identity credentials at runtime; fail closed if either is missing/identical."""
+    source = os.environ if env is None else env
+    secret_a = _validate_secret_value(identity_a_ref, source.get(identity_a_ref))
+    secret_b = _validate_secret_value(identity_b_ref, source.get(identity_b_ref))
+    if secret_a == secret_b:
+        raise MissingCredentialError(
+            "Runtime credentials for identity A and identity B must be distinct"
+        )
+    return RuntimeCredentials(
+        identity_a_ref=identity_a_ref,
+        identity_b_ref=identity_b_ref,
+        secret_a=secret_a,
+        secret_b=secret_b,
+    )
+
+
+def _percent_lower(encoded: str) -> str:
+    return _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), encoded)
+
+
+def _expand_secret_variants(secret: str) -> set[str]:
+    base_values: list[str] = [secret]
+    stripped_match = _LEADING_AUTH_PREFIX_RE.fullmatch(secret)
+    if stripped_match is not None and len(stripped_match.group(1)) >= MIN_SECRET_LENGTH:
+        base_values.append(stripped_match.group(1))
+
+    variants: set[str] = set()
+    for val in base_values:
+        variants.add(val)
+
+        # URL-encoded variants (RFC 3986 upper/lower hex and form quote_plus upper/lower hex)
+        q_std = quote(val, safe="")
+        variants.add(q_std)
+        variants.add(_percent_lower(q_std))
+        q_plus = quote_plus(val)
+        variants.add(q_plus)
+        variants.add(_percent_lower(q_plus))
+
+        # JSON-escaped variants (e.g., quotes/backslashes/unicode escapes)
+        variants.add(json.dumps(val, ensure_ascii=True)[1:-1])
+        variants.add(json.dumps(val, ensure_ascii=False)[1:-1])
+
+        # Base64 variants (standard, URL-safe, padded and unpadded)
+        if len(val) >= MIN_SECRET_LENGTH:
+            raw_bytes = val.encode("utf-8")
+            b64_std = base64.b64encode(raw_bytes).decode("ascii")
+            b64_url = base64.urlsafe_b64encode(raw_bytes).decode("ascii")
+            variants.add(b64_std)
+            variants.add(b64_std.rstrip("="))
+            variants.add(b64_url)
+            variants.add(b64_url.rstrip("="))
+
+    return {v for v in variants if v}
+
+
+class Redactor:
+    """Scrubs sensitive headers and runtime secret values before logging, storage, or export."""
+
+    def __init__(self, secrets: Iterable[str] = ()) -> None:
+        variants: set[str] = set()
+        for secret in secrets:
+            if not secret:
+                continue
+            variants.update(_expand_secret_variants(secret))
+        # Longest-first prevents partial replacement artifacts.
+        self._text_patterns: tuple[str, ...] = tuple(sorted(variants, key=len, reverse=True))
+        self._byte_patterns: tuple[bytes, ...] = tuple(
+            p.encode("utf-8") for p in self._text_patterns
+        )
+
+    def redact_text(self, text: str) -> str:
+        """Scrub all configured secret variants and inline auth tokens from text."""
+        result = text
+        for pattern in self._text_patterns:
+            if pattern in result:
+                result = result.replace(pattern, REDACTED_PLACEHOLDER)
+        result = _AUTH_SCHEME_RE.sub(rf"\1 {REDACTED_PLACEHOLDER}", result)
+        return result
+
+    def redact_bytes(self, data: bytes) -> bytes:
+        """Scrub configured UTF-8 secret variants and inline auth tokens from bounded bytes."""
+        result = data
+        placeholder_bytes = REDACTED_PLACEHOLDER.encode("utf-8")
+        for pattern in self._byte_patterns:
+            if pattern in result:
+                result = result.replace(pattern, placeholder_bytes)
+        result = _AUTH_SCHEME_BYTES_RE.sub(rb"\1 " + placeholder_bytes, result)
+        return result
+
+    def _redact_headers(
+        self,
+        headers: Mapping[str, str] | Iterable[tuple[str, str]],
+        safe_allowlist: frozenset[str],
+    ) -> dict[str, str]:
+        items = headers.items() if isinstance(headers, Mapping) else headers
+        redacted: dict[str, str] = {}
+        for name, value in items:
+            key = name.strip().lower()
+            if key in ALWAYS_REDACTED_HEADERS or key not in safe_allowlist:
+                redacted[key] = REDACTED_PLACEHOLDER
+            else:
+                cleaned = self.redact_text(value)
+                if key in redacted:
+                    redacted[key] = f"{redacted[key]}, {cleaned}"
+                else:
+                    redacted[key] = cleaned
+        return redacted
+
+    def redact_request_headers(
+        self, headers: Mapping[str, str] | Iterable[tuple[str, str]]
+    ) -> dict[str, str]:
+        """Allowlist safe request headers and redact all others + scrub secret values."""
+        return self._redact_headers(headers, SAFE_REQUEST_HEADERS)
+
+    def redact_response_headers(
+        self, headers: Mapping[str, str] | Iterable[tuple[str, str]]
+    ) -> dict[str, str]:
+        """Allowlist safe response headers and redact all others + scrub secret values."""
+        return self._redact_headers(headers, SAFE_RESPONSE_HEADERS)

@@ -46,7 +46,7 @@ def load_test_case(path: Path) -> TestCase:
         )
     except ConfigError:
         raise
-    except (json.JSONDecodeError, RecursionError) as exc:
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise ConfigError(f"Invalid JSON in configuration file: {exc}") from exc
 
     if not isinstance(parsed, dict):

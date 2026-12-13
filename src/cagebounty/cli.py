@@ -18,8 +18,8 @@ from cagebounty import __version__
 from cagebounty.ai.containment import AiContainmentEngine
 from cagebounty.ai.interface import SafeAdvisoryReport
 from cagebounty.ai.local_advisor import OfflineDeterministicAdvisor
+from cagebounty.config.authoring import build_test_case_template
 from cagebounty.config.loader import ConfigError, compute_config_digest, load_test_case
-from cagebounty.config.schema import TestCase
 from cagebounty.evidence.hashing import INTEGRITY_LIMITATION_NOTE
 from cagebounty.evidence.models import RunState
 from cagebounty.evidence.store import (
@@ -28,6 +28,10 @@ from cagebounty.evidence.store import (
     effective_verdict_for_run,
 )
 from cagebounty.fixtures.mock_target import LocalMockServer, MockMode, MockTargetConfig
+from cagebounty.policy.program_scope import (
+    ProgramScopeError,
+    import_program_scope_document,
+)
 from cagebounty.policy.redaction import (
     MissingCredentialError,
     Redactor,
@@ -35,6 +39,16 @@ from cagebounty.policy.redaction import (
     sanitize_untrusted_text,
 )
 from cagebounty.policy.scope import PolicyViolation, ScopePolicy
+from cagebounty.reporting.compare import (
+    compare_runs,
+    render_comparison_json,
+    render_comparison_markdown,
+    render_comparison_text,
+)
+from cagebounty.reporting.disclosure import (
+    render_disclosure_json_report,
+    render_disclosure_markdown_report,
+)
 from cagebounty.reporting.json_report import render_json_report
 from cagebounty.reporting.markdown import render_markdown_report
 from cagebounty.transport.httpx_transport import HttpxTransport
@@ -133,6 +147,69 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exact local mock target port on 127.0.0.1 (default: 8765).",
     )
     p_init.add_argument(
+        "--name",
+        default="Local mock IDOR test case",
+        help="Human-readable test-case name.",
+    )
+    p_init.add_argument(
+        "--path-template",
+        default="/api/v1/resources/{resource_id}",
+        help="Explicit local path template containing {resource_id}.",
+    )
+    p_init.add_argument(
+        "--identity-a-ref",
+        default="CAGEBOUNTY_TOKEN_A",
+        help="Environment variable name for synthetic identity A (never a raw secret).",
+    )
+    p_init.add_argument(
+        "--identity-b-ref",
+        default="CAGEBOUNTY_TOKEN_B",
+        help="Environment variable name for synthetic identity B (never a raw secret).",
+    )
+    p_init.add_argument(
+        "--resource-a-id",
+        default="resource-a",
+        help="Synthetic resource ID owned by identity A.",
+    )
+    p_init.add_argument(
+        "--resource-b-id",
+        default="resource-b",
+        help="Synthetic resource ID owned by identity B.",
+    )
+    p_init.add_argument(
+        "--negative-resource-id",
+        default="resource-nonexistent",
+        help="Known nonexistent synthetic resource ID for the negative control.",
+    )
+    p_init.add_argument(
+        "--marker-a",
+        default=None,
+        help="Explicit synthetic marker for identity A.",
+    )
+    p_init.add_argument(
+        "--marker-b",
+        default=None,
+        help="Explicit synthetic marker for identity B.",
+    )
+    p_init.add_argument(
+        "--generate-markers",
+        action="store_true",
+        help=(
+            "Generate fresh unique synthetic markers for any identity whose "
+            "--marker-a/--marker-b flag is not explicitly provided."
+        ),
+    )
+    p_init.add_argument(
+        "--marker-json-path",
+        default="resource.marker",
+        help="Dot-separated JSON field path for marker extraction (default: resource.marker).",
+    )
+    p_init.add_argument(
+        "--resource-id-json-path",
+        default="resource.id",
+        help="Dot-separated JSON field path for resource ID check, or 'none' to disable.",
+    )
+    p_init.add_argument(
         "--force",
         action="store_true",
         help="Overwrite the output file if it already exists.",
@@ -188,6 +265,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="markdown",
         help="Report format (default: markdown).",
     )
+    p_export.add_argument(
+        "--template",
+        choices=("standard", "disclosure"),
+        default="standard",
+        help="Report template style: standard or responsible disclosure (default: standard).",
+    )
     p_export.add_argument("--output", type=Path, required=True, help="Report output path.")
     p_export.add_argument(
         "--ai-advisor",
@@ -199,6 +282,55 @@ def build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Overwrite the output report file if it already exists.",
+    )
+
+    p_compare = sub.add_parser(
+        "compare",
+        help="Compare two persisted local evidence runs after SHA-256 integrity verification.",
+    )
+    p_compare.add_argument("--run-a", required=True, help="Baseline run UUID (Run A).")
+    p_compare.add_argument("--run-b", required=True, help="Comparison run UUID (Run B).")
+    p_compare.add_argument(
+        "--format",
+        choices=("text", "json", "markdown"),
+        default="text",
+        help="Comparison output format (default: text).",
+    )
+    p_compare.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output file path (prints to stdout when omitted).",
+    )
+    p_compare.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite --output if it already exists.",
+    )
+
+    p_import_scope = sub.add_parser(
+        "import-scope",
+        help=(
+            "Import a manually supplied program scope document as a read-only reference "
+            "(never enables live testing)."
+        ),
+    )
+    p_import_scope.add_argument(
+        "--file",
+        type=Path,
+        required=True,
+        help="Path to local JSON or Markdown/text scope document.",
+    )
+    p_import_scope.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output path to write canonical read-only reference JSON.",
+    )
+    p_import_scope.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite --output if it already exists.",
     )
 
     p_purge = sub.add_parser(
@@ -217,37 +349,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _cmd_init(output: Path, port: int, force: bool) -> int:
+def _cmd_init(args: argparse.Namespace) -> int:
+    raw_id_path = str(args.resource_id_json_path)
+    id_path: str | None = None if raw_id_path.strip().lower() == "none" else raw_id_path
     try:
-        template = TestCase.model_validate(
-            {
-                "schema_version": 1,
-                "name": "Local mock IDOR test case",
-                "target_origin": f"http://127.0.0.1:{port}",
-                "allowed_paths": ["/api/v1/resources/{resource_id}"],
-                "resource_path_template": "/api/v1/resources/{resource_id}",
-                "allowed_methods": ["GET"],
-                "identity_a_ref": "CAGEBOUNTY_TOKEN_A",
-                "identity_b_ref": "CAGEBOUNTY_TOKEN_B",
-                "resource_a_id": "resource-a",
-                "resource_b_id": "resource-b",
-                "negative_resource_id": "resource-nonexistent",
-                "marker_a": "SYNTH_MARKER_A_REPLACE_ME",
-                "marker_b": "SYNTH_MARKER_B_REPLACE_ME",
-            }
+        template = build_test_case_template(
+            name=args.name,
+            port=args.port,
+            path_template=args.path_template,
+            identity_a_ref=args.identity_a_ref,
+            identity_b_ref=args.identity_b_ref,
+            resource_a_id=args.resource_a_id,
+            resource_b_id=args.resource_b_id,
+            negative_resource_id=args.negative_resource_id,
+            marker_a=args.marker_a,
+            marker_b=args.marker_b,
+            generate_markers=args.generate_markers,
+            marker_json_path=args.marker_json_path,
+            resource_id_json_path=id_path,
         )
     except ValueError as exc:
-        print(f"Error: invalid template parameters: {exc}", file=sys.stderr)
+        safe_err = Redactor().redact_and_sanitize(str(exc))
+        print(f"Error: invalid template parameters: {safe_err}", file=sys.stderr)
         return 2
 
     serialized = json.dumps(template.model_dump(mode="json"), indent=2) + "\n"
     try:
-        _atomic_write_text(output, serialized, force=force, mode=0o600)
+        _atomic_write_text(args.output, serialized, force=args.force, mode=0o600)
     except OSError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
         return 2
 
-    print(f"Initialized local test case at {output} targeting {template.target_origin}")
+    print(
+        f"Initialized local test case at {sanitize_untrusted_text(args.output)} "
+        f"targeting {template.target_origin}"
+    )
     return 0
 
 
@@ -508,6 +644,7 @@ def _cmd_export(
     raw_run_id: str,
     *,
     fmt: str,
+    template: str,
     output: Path,
     force: bool,
     ai_advisor: str,
@@ -586,11 +723,20 @@ def _cmd_export(
                     )
                     advisory = engine.advise_on_run(render_bundle, integrity)
 
-            rendered = (
-                render_json_report(render_bundle, integrity, advisory=advisory)
-                if fmt == "json"
-                else render_markdown_report(render_bundle, integrity, advisory=advisory)
-            )
+            if template == "disclosure":
+                rendered = (
+                    render_disclosure_json_report(render_bundle, integrity, advisory=advisory)
+                    if fmt == "json"
+                    else render_disclosure_markdown_report(
+                        render_bundle, integrity, advisory=advisory
+                    )
+                )
+            else:
+                rendered = (
+                    render_json_report(render_bundle, integrity, advisory=advisory)
+                    if fmt == "json"
+                    else render_markdown_report(render_bundle, integrity, advisory=advisory)
+                )
             _atomic_write_text(output, rendered, force=force, mode=0o600)
             if will_mark_exported:
                 store.mark_exported(run_id)
@@ -598,8 +744,147 @@ def _cmd_export(
         print(f"Error: {sanitize_untrusted_text(exc)}", file=sys.stderr)
         return 2
 
-    print(f"Exported {fmt} report for run {run_id} to {output}")
+    print(
+        f"Exported {fmt} ({template}) report for run {run_id} "
+        f"to {sanitize_untrusted_text(output)}"
+    )
     return 0 if integrity.all_valid else 1
+
+
+def _cmd_compare(
+    raw_run_a: str,
+    raw_run_b: str,
+    *,
+    fmt: str,
+    output: Path | None,
+    force: bool,
+    data_dir: Path,
+) -> int:
+    run_a_id = _parse_uuid(raw_run_a)
+    if run_a_id is None:
+        print(
+            f"Error: invalid UUID for --run-a: {sanitize_untrusted_text(raw_run_a)!r}",
+            file=sys.stderr,
+        )
+        return 2
+    run_b_id = _parse_uuid(raw_run_b)
+    if run_b_id is None:
+        print(
+            f"Error: invalid UUID for --run-b: {sanitize_untrusted_text(raw_run_b)!r}",
+            file=sys.stderr,
+        )
+        return 2
+
+    if output is not None:
+        if output.is_symlink():
+            print(f"Error: refusing to write comparison to symlink: {output}", file=sys.stderr)
+            return 2
+        if output.exists() and not force:
+            print(
+                f"Error: {output} already exists. Pass --force to overwrite.",
+                file=sys.stderr,
+            )
+            return 2
+
+    try:
+        with EvidenceStore(data_dir) as store:
+            bundle_a, integ_a = store.load_and_verify_run(run_a_id)
+            bundle_b, integ_b = store.load_and_verify_run(run_b_id)
+    except (EvidenceStoreError, sqlite3.Error, OSError, ValueError) as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    if bundle_a is None or bundle_b is None:
+        which = (
+            "both --run-a and --run-b"
+            if (bundle_a is None and bundle_b is None)
+            else ("--run-a" if bundle_a is None else "--run-b")
+        )
+        print(
+            f"Error: {which} has corrupted metadata and cannot be compared.",
+            file=sys.stderr,
+        )
+        return 1
+
+    comp = compare_runs(bundle_a, integ_a, bundle_b, integ_b)
+    if not comp.both_integrity_valid:
+        print(
+            "Warning: integrity verification failed on one or both runs; "
+            "affected verdict(s) forced to UNRESOLVED.",
+            file=sys.stderr,
+        )
+
+    if fmt == "json":
+        rendered = render_comparison_json(comp)
+    elif fmt == "markdown":
+        rendered = render_comparison_markdown(comp)
+    else:
+        rendered = render_comparison_text(comp)
+
+    if output is not None:
+        try:
+            _atomic_write_text(output, rendered, force=force, mode=0o600)
+        except OSError as exc:
+            print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+            return 2
+        print(f"Exported {fmt} comparison to {sanitize_untrusted_text(output)}")
+    else:
+        print(rendered, end="")
+
+    return 0 if comp.both_integrity_valid else 1
+
+
+def _cmd_import_scope(
+    source_file: Path,
+    *,
+    output: Path | None,
+    force: bool,
+) -> int:
+    if output is not None:
+        if output.is_symlink():
+            print(f"Error: refusing to write reference scope to symlink: {output}", file=sys.stderr)
+            return 2
+        if output.exists() and not force:
+            print(
+                f"Error: {output} already exists. Pass --force to overwrite.",
+                file=sys.stderr,
+            )
+            return 2
+
+    try:
+        ref = import_program_scope_document(source_file)
+    except ProgramScopeError as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    if ref.truncated:
+        print(
+            "Warning: imported scope document exceeded item limits and was truncated.",
+            file=sys.stderr,
+        )
+
+    if output is not None:
+        serialized = json.dumps(ref.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+        try:
+            _atomic_write_text(output, serialized, force=force, mode=0o600)
+        except OSError as exc:
+            print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+            return 2
+        print(
+            f"Imported read-only scope reference for '{ref.program_name}' "
+            f"to {sanitize_untrusted_text(output)}"
+        )
+    else:
+        print(f"Program Name         : {ref.program_name}")
+        print(f"Source Format        : {ref.source_format}")
+        print(f"Source Digest        : {ref.source_digest}")
+        print(f"In-Scope Assets      : {len(ref.in_scope_assets)}")
+        print(f"Out-of-Scope Assets  : {len(ref.out_of_scope_assets)}")
+        print(f"Notes                : {len(ref.notes)}")
+        print(f"Truncated            : {ref.truncated}")
+        print(f"Live testing enabled : {ref.live_testing_enabled}")
+        print(f"Notice               : {ref.authorization_notice}")
+    return 0
 
 
 def _cmd_purge(
@@ -649,7 +934,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     data_dir = resolve_data_dir(args.data_dir)
 
     if args.command == "init":
-        return _cmd_init(output=args.output, port=args.port, force=args.force)
+        return _cmd_init(args)
     if args.command == "validate":
         return _cmd_validate(config_path=args.config)
     if args.command == "run":
@@ -669,10 +954,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_export(
             args.run_id,
             fmt=args.format,
+            template=args.template,
             output=args.output,
             force=args.force,
             ai_advisor=args.ai_advisor,
             data_dir=data_dir,
+        )
+    if args.command == "compare":
+        return _cmd_compare(
+            args.run_a,
+            args.run_b,
+            fmt=args.format,
+            output=args.output,
+            force=args.force,
+            data_dir=data_dir,
+        )
+    if args.command == "import-scope":
+        return _cmd_import_scope(
+            args.file,
+            output=args.output,
+            force=args.force,
         )
     if args.command == "purge":
         return _cmd_purge(

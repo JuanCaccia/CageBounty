@@ -32,7 +32,7 @@ from cagebounty.evidence.store import (
     StoredRunBundle,
     effective_verdict_for_run,
 )
-from cagebounty.policy.redaction import Redactor, sanitize_untrusted_text
+from cagebounty.policy.redaction import Redactor
 from cagebounty.policy.scope import PolicyViolation, RequestIntent, ScopePolicy
 from cagebounty.workflow.models import TestPlan
 
@@ -40,7 +40,7 @@ _PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 def _clean_model_text(text: str, redactor: Redactor, *, max_len: int) -> str:
-    cleaned = sanitize_untrusted_text(redactor.redact_text(text))
+    cleaned = redactor.redact_and_sanitize(text)
     cleaned = cleaned.replace("<", "&lt;").replace(">", "&gt;").strip()
     if not cleaned:
         return "[empty]"
@@ -50,7 +50,7 @@ def _clean_model_text(text: str, redactor: Redactor, *, max_len: int) -> str:
 def _sanitize_provider_name(raw_name: object, redactor: Redactor) -> str:
     if not isinstance(raw_name, str):
         return "unknown-provider"
-    scrubbed = sanitize_untrusted_text(redactor.redact_text(raw_name)).strip()
+    scrubbed = redactor.redact_and_sanitize(raw_name).strip()
     if _PROVIDER_NAME_RE.fullmatch(scrubbed):
         return scrubbed
     # Strip disallowed chars and clamp to 64 chars, falling back cleanly.

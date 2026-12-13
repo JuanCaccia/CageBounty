@@ -35,6 +35,8 @@ def test_xdg_data_dir_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         ["inspect", "--help"],
         ["verify", "--help"],
         ["export", "--help"],
+        ["compare", "--help"],
+        ["import-scope", "--help"],
         ["purge", "--help"],
     ],
 )

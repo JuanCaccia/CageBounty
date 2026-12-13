@@ -2,7 +2,7 @@
 
 Evidence-first, local-first security research assistant focused on deterministic Broken Access Control / IDOR verification against a bundled local mock target.
 
-> Status: Phase 4 complete (deterministic core + local `127.0.0.1` mock fixture + constrained `httpx` transport + three-control orchestrator + SQLite/content-addressed redacted evidence store + Markdown/JSON report export + optional provider-neutral AI advisor behind deterministic containment).
+> Status: Phase 5 complete (all roadmap phases 0–5 implemented: deterministic core, local `127.0.0.1` mock fixture, constrained `httpx` transport, three-control orchestrator, SQLite/content-addressed evidence store, Markdown/JSON & responsible-disclosure reports, optional contained AI advisor, multi-run comparison, enhanced test-case authoring, and read-only manual scope import).
 
 ## Safety & Integrity Guarantees
 
@@ -17,8 +17,8 @@ Evidence-first, local-first security research assistant focused on deterministic
 ```bash
 uv sync
 
-# 1. Generate a local-only test case template (no secrets stored in JSON)
-uv run cagebounty init --output /tmp/cagebounty-case.json --port 8765
+# 1. Generate a local-only test case template with unique synthetic markers (no secrets)
+uv run cagebounty init --output /tmp/cagebounty-case.json --port 8765 --generate-markers
 
 # 2. Supply two distinct synthetic runtime credentials via environment variables
 export CAGEBOUNTY_TOKEN_A="synth-token-alpha-0001"
@@ -36,12 +36,21 @@ uv run cagebounty inspect --run-id <RUN_ID>
 uv run cagebounty verify --run-id <RUN_ID>
 uv run cagebounty export --run-id <RUN_ID> --format markdown --output /tmp/report.md
 uv run cagebounty export --run-id <RUN_ID> --format json --output /tmp/report.json
-# Optional: include clearly separated offline AI commentary (non-authoritative)
+# Optional: export responsible-disclosure draft or opt-in offline AI commentary
+uv run cagebounty export --run-id <RUN_ID> --format markdown --template disclosure --output /tmp/disclosure.md
 uv run cagebounty export --run-id <RUN_ID> --format markdown --ai-advisor offline --output /tmp/report-ai.md
+
+# 6. Compare two persisted runs (e.g., before vs after fix: CONFIRMED -> DISPROVEN)
+uv run cagebounty compare --run-a <RUN_A_ID> --run-b <RUN_B_ID> --format markdown
+
+# 7. Optional: import a manually supplied scope document as read-only reference (live testing remains disabled)
+uv run cagebounty import-scope --file /path/to/scope.md --output /tmp/scope-ref.json
+
+# 8. Purge local evidence (explicit target + --confirm required)
 uv run cagebounty purge --run-id <RUN_ID> --confirm
 ```
 
-Evidence is stored under the XDG Data Directory (`$XDG_DATA_HOME/cagebounty`, defaulting to `~/.local/share/cagebounty`), overridable via `--data-dir <PATH>`.
+Evidence is stored under the XDG Data Directory (`$XDG_DATA_HOME/cagebounty`, defaulting to `~/.local/share/cagebounty`), overridable via the global `--data-dir <PATH>` flag placed before the subcommand (e.g., `uv run cagebounty --data-dir /tmp/cb-data runs`).
 
 ## Development
 

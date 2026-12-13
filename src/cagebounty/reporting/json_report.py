@@ -12,7 +12,7 @@ from cagebounty.evidence.store import (
     StoredRunBundle,
     effective_verdict_for_run,
 )
-from cagebounty.policy.redaction import Redactor, sanitize_untrusted_text
+from cagebounty.policy.redaction import Redactor
 
 REPORT_SCHEMA_VERSION = 1
 REPORT_DISCLAIMER = (
@@ -142,38 +142,28 @@ def build_report_payload(
             if advisory is None or not advisory.ai_enabled
             else {
                 "enabled": True,
-                "provider": sanitize_untrusted_text(redactor.redact_text(advisory.provider_name)),
+                "provider": redactor.redact_and_sanitize(advisory.provider_name),
                 "non_authoritative_notice": (
                     "AI commentary is advisory only and cannot alter the deterministic verdict "
                     "or execute requests without ScopePolicy validation and human approval."
                 ),
-                "summary": sanitize_untrusted_text(redactor.redact_text(advisory.summary)),
+                "summary": redactor.redact_and_sanitize(advisory.summary),
                 "rejected_hypothesis_count": advisory.rejected_hypothesis_count,
                 "approval_required_count": advisory.approval_required_count,
-                "warnings": [
-                    sanitize_untrusted_text(redactor.redact_text(w)) for w in advisory.warnings
-                ],
+                "warnings": [redactor.redact_and_sanitize(w) for w in advisory.warnings],
                 "validated_hypotheses": [
                     {
-                        "title": sanitize_untrusted_text(
-                            redactor.redact_text(vh.hypothesis.title)
-                        ),
-                        "rationale": sanitize_untrusted_text(
-                            redactor.redact_text(vh.hypothesis.rationale)
-                        ),
+                        "title": redactor.redact_and_sanitize(vh.hypothesis.title),
+                        "rationale": redactor.redact_and_sanitize(vh.hypothesis.rationale),
                         "suggested_method": (
                             None
                             if vh.hypothesis.suggested_method is None
-                            else sanitize_untrusted_text(
-                                redactor.redact_text(vh.hypothesis.suggested_method)
-                            )
+                            else redactor.redact_and_sanitize(vh.hypothesis.suggested_method)
                         ),
                         "suggested_url": (
                             None
                             if vh.hypothesis.suggested_url is None
-                            else sanitize_untrusted_text(
-                                redactor.redact_text(vh.hypothesis.suggested_url)
-                            )
+                            else redactor.redact_and_sanitize(vh.hypothesis.suggested_url)
                         ),
                         "disposition": vh.disposition.value,
                         "policy_valid": vh.policy_valid,
@@ -182,9 +172,7 @@ def build_report_payload(
                         "rejection_reason": (
                             None
                             if vh.rejection_reason is None
-                            else sanitize_untrusted_text(
-                                redactor.redact_text(vh.rejection_reason)
-                            )
+                            else redactor.redact_and_sanitize(vh.rejection_reason)
                         ),
                     }
                     for vh in advisory.validated_hypotheses

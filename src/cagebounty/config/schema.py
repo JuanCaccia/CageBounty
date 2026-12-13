@@ -13,6 +13,10 @@ _ORIGIN_RE = re.compile(r"^http://127\.0\.0\.1:([1-9][0-9]{0,4})$")
 _ENV_REF_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_PATH_SEGMENT_RE = re.compile(r"^(?:\{resource_id\}|[A-Za-z0-9._~-]+)$")
+_MARKER_AUTH_PREFIX_RE = re.compile(r"^(?:Bearer|Basic|Token)\s+", re.IGNORECASE)
+_MARKER_UNSAFE_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u0085\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+)
 
 HttpMethod = Literal["GET"]
 
@@ -33,7 +37,7 @@ def validate_path_template(path: str) -> str:
         if seg in (".", ".."):
             raise ValueError("Path traversal segments ('.', '..') are forbidden")
         if not _SAFE_PATH_SEGMENT_RE.fullmatch(seg):
-            raise ValueError(f"Unsupported path segment: {seg!r}")
+            raise ValueError("Unsupported characters in path segment")
     return path
 
 
@@ -172,8 +176,10 @@ class TestCase(BaseModel):
     @field_validator("marker_a", "marker_b")
     @classmethod
     def _check_marker(cls, value: str) -> str:
-        if not value.strip() or any(ord(ch) < 32 for ch in value):
+        if not value.strip() or _MARKER_UNSAFE_RE.search(value) is not None:
             raise ValueError("Marker must be a non-blank printable synthetic string")
+        if _MARKER_AUTH_PREFIX_RE.match(value.strip()) is not None:
+            raise ValueError("Marker must be a synthetic value, never an authorization credential")
         return value
 
     @model_validator(mode="after")

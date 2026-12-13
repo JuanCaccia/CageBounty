@@ -153,7 +153,7 @@ def render_markdown_report(
             lines.append("")
             for idx, hyp in enumerate(ai_info["validated_hypotheses"], start=1):
                 lines.append(
-                    f"{idx}. **{_md_cell(hyp['title'])}** "
+                    f"{idx}. **`{_md_cell(hyp['title'])}`** "
                     f"(`{_md_cell(hyp['disposition'])}`, "
                     f"policy_valid=`{hyp['policy_valid']}`, "
                     f"requires_human_approval=`{hyp['requires_human_approval']}`, "

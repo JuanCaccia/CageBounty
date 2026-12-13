@@ -650,7 +650,7 @@ class EvidenceStore:
         for row in rows:
             try:
                 run = _row_to_run(row)
-            except (ValueError, ValidationError):
+            except (ValueError, TypeError, ValidationError):
                 continue
             target_origin = "<corrupt-config>"
             tc_name = "<corrupt-config>" if row["tc_name"] is None else str(row["tc_name"])
@@ -695,7 +695,7 @@ class EvidenceStore:
                     hmac.compare_digest(compute_config_digest(tc), run.config_digest)
                     and tc.id == run.test_case_id
                 )
-        except (ValueError, ValidationError, json.JSONDecodeError):
+        except (ValueError, TypeError, ValidationError, json.JSONDecodeError):
             config_digest_valid = False
 
         ev_rows = self._conn.execute(
@@ -712,7 +712,7 @@ class EvidenceStore:
             ctrl = str(ev_row["control_type"])
             try:
                 record = _row_to_evidence(ev_row)
-            except (ValueError, ValidationError, json.JSONDecodeError) as exc:
+            except (ValueError, TypeError, ValidationError, json.JSONDecodeError) as exc:
                 checks.append(
                     EvidenceIntegrityCheck(
                         evidence_id=ev_id,
@@ -815,7 +815,7 @@ class EvidenceStore:
         else:
             try:
                 verdict = _row_to_verdict(verdict_row)
-            except (ValueError, ValidationError, json.JSONDecodeError) as exc:
+            except (ValueError, TypeError, ValidationError, json.JSONDecodeError) as exc:
                 verdict_reason = f"Stored verdict record invalid: {exc}"
             else:
                 verdict_valid, verdict_reason = self._verify_verdict_consistency(
@@ -943,7 +943,7 @@ class EvidenceStore:
                 return False
             else:
                 body_bytes = None
-        except (ValueError, ValidationError, json.JSONDecodeError, EvidenceStoreError):
+        except (ValueError, TypeError, ValidationError, json.JSONDecodeError, EvidenceStoreError):
             return False
         return verify_evidence_record(record, body_bytes=body_bytes)
 

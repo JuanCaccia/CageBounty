@@ -1,0 +1,337 @@
+# Manual de Uso — CageBounty
+
+**CageBounty** es un asistente de investigación de seguridad *local-first* y *evidence-first* especializado en la verificación determinista de **Broken Access Control / IDOR (BOLA)** mediante controles experimentales reproducibles, redacción estricta previa al almacenamiento y verificación de integridad con SHA-256.
+
+---
+
+## 1. Modelo de seguridad y alcance
+
+Antes de ejecutar cualquier comando, ten en cuenta las garantías no negociables de CageBounty:
+
+- **Solo loopback `127.0.0.1`:** El MVP acepta únicamente `http://127.0.0.1:<puerto_autorizado>`. Rechaza cualquier dominio público, `localhost`, IPv6 (`::1`), IPs privadas RFC1918 y puertos distintos al autorizado explícitamente en la línea de comandos.
+- **Cero DNS, cero proxies, cero redirects, cero retries:** `ScopePolicy` valida cada solicitud antes de cualquier socket; `HttpxTransport` ignora proxies de entorno (`trust_env=False`), deshabilita redirecciones (`follow_redirects=False`), deshabilita reintentos (`retries=0`), limpia cookies entre controles, lee por streaming raw (`iter_raw`) con tope de bytes y deadline total, y verifica la IP conectada del peer TCP (`127.0.0.1`).
+- **Sin persistencia de secretos:** Las credenciales se pasan **solo en memoria** mediante variables de entorno. La redacción ocurre estrictamente **antes** del almacenamiento en SQLite, de los artefactos en disco, del cálculo de SHA-256 y de la exportación de reportes.
+- **Veredicto puramente determinista:** El verificador emite únicamente `CONFIRMED`, `DISPROVEN` o `UNRESOLVED`. El asesor de IA es opcional, está deshabilitado por defecto y no tiene acceso a red, credenciales, SQLite ni autoridad sobre veredictos.
+- **Límite honesto de integridad:** Los hashes SHA-256 locales detectan corrupción accidental y ediciones inconsistentes entre metadatos y artefactos; no proveen resistencia criptográfica frente a un atacante con acceso local de escritura tanto a la base SQLite como a los archivos de cuerpo, ni prueban la autenticidad de un servidor remoto.
+- **Fuera de alcance:** Testing contra objetivos públicos en vivo, escaneo autónomo, crawling, fuzzing, descubrimiento de endpoints y envío automático de reportes.
+
+---
+
+## 2. Requisitos e instalación
+
+- **Python:** `>= 3.12` (recomendado `3.13.5`, fijado en `.python-version`)
+- **Gestor de paquetes:** `uv`
+- **Opcional:** `docker` (para ejecutar laboratorios vulnerables locales como VAmPI)
+
+```bash
+uv sync
+
+# Verificar instalación y suite completa (unit + integración + seguridad + lint + tipos)
+uv run pytest
+uv run ruff check .
+uv run mypy
+```
+
+---
+
+## 3. Conceptos clave
+
+### 3.1 Flujo fijo de tres controles
+Cada ejecución congela un plan inmutable de tres solicitudes secuenciales (`GET`), ejecutadas con la identidad A:
+
+1. **`POSITIVE` (control positivo):** Identidad A solicita su propio recurso (`resource_a_id`). Debe devolver `200` JSON con `marker_a` exacto en el campo configurado (`fixture_contract.marker_json_path`). Demuestra que la autenticación y el contrato funcionan.
+2. **`NEGATIVE` (control negativo):** Identidad A solicita un recurso inexistente (`negative_resource_id`). Debe devolver `404` (o los códigos 4xx configurados) JSON sin exponer ningún marcador. Establece la línea base de inexistencia/denegación.
+3. **`CROSS_IDENTITY` (prueba cruzada):** Identidad A solicita el recurso de la identidad B (`resource_b_id`).
+
+### 3.2 Matriz determinista de veredictos
+
+| Control Positivo | Control Negativo | Observación `CROSS_IDENTITY` | Veredicto |
+|---|---|---|---|
+| Válido | Válido | `marker_b` exacto en `marker_json_path` (y `resource_b_id` si está configurado) | **`CONFIRMED`** |
+| Válido | Válido | Status en `disproven_expected_statuses` (`403`/`404`), JSON válido y `marker_b` ausente en toda la respuesta | **`DISPROVEN`** |
+| Inválido | Cualquiera | Cualquiera | **`UNRESOLVED`** |
+| Cualquiera | Inválido | Cualquiera | **`UNRESOLVED`** |
+| Válido | Válido | Timeout, error de transporte, redirect (`3xx`), body truncado, JSON inválido, `200` genérico sin `marker_b` exacto, o `marker_b` fuera del campo del contrato | **`UNRESOLVED`** |
+| Cualquiera | Cualquiera | Fallo de integridad SHA-256 o evidencia incompleta | **`UNRESOLVED`** |
+
+### 3.3 Directorio de datos local (XDG)
+Por defecto CageBounty guarda evidencias en `$XDG_DATA_HOME/cagebounty` (o `~/.local/share/cagebounty`), fuera del repositorio Git:
+- `cagebounty.sqlite3`: metadatos de test cases, corridas, registros redactados y veredictos (con triggers *append-only* y `PRAGMA secure_delete = ON`).
+- `bodies/<sha256[:2]>/<sha256>.bin`: cuerpos de respuesta redactados, acotados y direccionados por contenido.
+
+Puedes aislar cualquier prueba pasando la opción global **`--data-dir <RUTA>` antes del subcomando**:
+```bash
+uv run cagebounty --data-dir /tmp/mi-lab runs
+```
+
+---
+
+## 4. Referencia de comandos CLI
+
+Todos los subcomandos tienen ayuda interactiva (`uv run cagebounty <comando> --help`).
+
+| Comando | Propósito |
+|---|---|
+| `init` | Genera un `TestCase` JSON local (`127.0.0.1`, `GET`, sin secretos). Soporta `--port`, `--name`, `--path-template`, `--identity-a-ref`, `--identity-b-ref`, `--resource-a-id`, `--resource-b-id`, `--negative-resource-id`, `--marker-a`, `--marker-b`, `--generate-markers`, `--marker-json-path`, `--resource-id-json-path` (`none` para desactivar), `--force`. |
+| `validate` | Valida un `TestCase` JSON contra el esquema estricto (`extra="forbid"`) e imprime su `Config digest` SHA-256. |
+| `run` | Ejecuta el flujo de tres controles y persiste la evidencia redactada. Exige `--mock-mode {secure,vulnerable}` (mock integrado) **o** `--authorized-port <PORT>` (target local en `127.0.0.1:<PORT>`). |
+| `runs` | Lista todas las corridas locales registradas (más recientes primero). |
+| `inspect` | Verifica integridad y muestra los metadatos, headers redactados y digests de una corrida (`--run-id <UUID>`). |
+| `verify` | Verifica SHA-256 de configuración, registros, artefactos en disco y re-evaluación determinista del veredicto (`--run-id <UUID>`). |
+| `export` | Exporta un reporte sanitizado sin secretos: `--run-id <UUID>`, `--format {markdown,json}`, `--template {standard,disclosure}`, `--ai-advisor {disabled,offline}`, `--output <PATH>`, `--force`. |
+| `compare` | Compara dos corridas tras verificar integridad de ambas: `--run-a <UUID>`, `--run-b <UUID>`, `--format {text,json,markdown}`, `--output <PATH>`, `--force`. |
+| `import-scope` | Importa un documento manual de scope (JSON o Markdown/texto) como **referencia de solo lectura** (`live_testing_enabled: False` siempre). Nunca modifica `ScopePolicy`. |
+| `purge` | Elimina una corrida (`--run-id <UUID>`) o toda la evidencia (`--all`). Exige `--confirm`, limpia artefactos no referenciados y ejecuta `VACUUM`. |
+
+### Códigos de salida
+- **`0`**: operación exitosa e integridad válida (en `run`, corrida `EVALUATED`, sin importar si el veredicto es `CONFIRMED`, `DISPROVEN` o `UNRESOLVED`).
+- **`1`**: ejecución incompleta (`INCOMPLETE`, por ejemplo timeout o respuesta truncada) o fallo de verificación de integridad en `verify` / `inspect` / `export` / `compare` (donde el veredicto efectivo se fuerza a `UNRESOLVED`).
+- **`2`**: error de configuración, credenciales faltantes/inválidas, rechazo de política (`REJECTED_BY_POLICY`), archivo existente sin `--force`, symlink rechazado o error de argumentos.
+
+---
+
+## 5. Prueba rápida con el mock integrado (sin Docker)
+
+```bash
+uv run cagebounty init --output /tmp/cb-mock.json --port 8765 --generate-markers
+
+export CAGEBOUNTY_TOKEN_A="synth-token-alpha-0001"
+export CAGEBOUNTY_TOKEN_B="synth-token-bravo-0002"
+
+# Modo vulnerable -> CONFIRMED
+uv run cagebounty --data-dir /tmp/cb-mock-data run \
+  --config /tmp/cb-mock.json \
+  --mock-mode vulnerable
+
+# Modo seguro -> DISPROVEN
+uv run cagebounty --data-dir /tmp/cb-mock-data run \
+  --config /tmp/cb-mock.json \
+  --mock-mode secure
+
+# Limpieza
+uv run cagebounty --data-dir /tmp/cb-mock-data purge --all --confirm
+```
+
+---
+
+## 6. Ejemplo práctico completo: VAmPI en Docker (`127.0.0.1:5000`)
+
+[**VAmPI**](https://github.com/erev0s/VAmPI) es una API REST JSON vulnerable por diseño que incluye un modo vulnerable (`vulnerable=1`, BOLA/IDOR en `GET /books/v1/{book_title}`) y un modo seguro (`vulnerable=0`). Es ideal para validar CageBounty de punta a punta contra un servicio real local.
+
+> **Importante:** Por defecto VAmPI expira los tokens JWT a los 60 segundos (`tokentimetolive=60`). En ambos casos pasamos `-e tokentimetolive=600` (10 minutos) y comprobamos ambos tokens con `curl` **antes** de ejecutar CageBounty.
+
+---
+
+### Caso 1 — VAmPI vulnerable (`vulnerable=1`) → `CONFIRMED`
+
+#### 1.1 Levantar VAmPI en modo vulnerable atado solo a `127.0.0.1`
+```bash
+docker run -d --rm \
+  --name vampi \
+  -p 127.0.0.1:5000:5000 \
+  -e vulnerable=1 \
+  -e tokentimetolive=600 \
+  erev0s/vampi
+
+curl -s http://127.0.0.1:5000/createdb
+echo
+```
+
+#### 1.2 Crear identidades sintéticas, obtener tokens JWT y crear los dos recursos
+```bash
+# Registrar usuarios sintéticos A (Alice) y B (Bob)
+curl -s -X POST http://127.0.0.1:5000/users/v1/register \
+  -H "Content-Type: application/json" \
+  -d '{"username":"synth_alice","password":"SynthPassA!123","email":"alice@example.local"}'
+echo
+
+curl -s -X POST http://127.0.0.1:5000/users/v1/register \
+  -H "Content-Type: application/json" \
+  -d '{"username":"synth_bob","password":"SynthPassB!456","email":"bob@example.local"}'
+echo
+
+# Generar CAGEBOUNTY_TOKEN_A y CAGEBOUNTY_TOKEN_B en memoria (variables de entorno)
+export CAGEBOUNTY_TOKEN_A=$(curl -s -X POST http://127.0.0.1:5000/users/v1/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"synth_alice","password":"SynthPassA!123"}' \
+  | uv run python -c "import sys, json; print(json.load(sys.stdin)['auth_token'])")
+
+export CAGEBOUNTY_TOKEN_B=$(curl -s -X POST http://127.0.0.1:5000/users/v1/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"synth_bob","password":"SynthPassB!456"}' \
+  | uv run python -c "import sys, json; print(json.load(sys.stdin)['auth_token'])")
+
+# Crear libro de Alice (marcador A) y libro de Bob (marcador B)
+curl -s -X POST http://127.0.0.1:5000/books/v1 \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $CAGEBOUNTY_TOKEN_A" \
+  -d '{"book_title":"book-alice-001","secret":"SYNTH_VAMPI_MARKER_A_001"}'
+echo
+
+curl -s -X POST http://127.0.0.1:5000/books/v1 \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $CAGEBOUNTY_TOKEN_B" \
+  -d '{"book_title":"book-bob-002","secret":"SYNTH_VAMPI_MARKER_B_002"}'
+echo
+```
+
+#### 1.3 Comprobar con `curl` que ambos tokens y las líneas base funcionan
+```bash
+# Confirmar que ambos tokens existen y son distintos (sin imprimirlos)
+test -n "$CAGEBOUNTY_TOKEN_A" && test -n "$CAGEBOUNTY_TOKEN_B" \
+  && test "$CAGEBOUNTY_TOKEN_A" != "$CAGEBOUNTY_TOKEN_B" \
+  && echo "OK: tokens cargados y distintos"
+
+# Token A lee book-alice-001 -> debe devolver HTTP 200 con SYNTH_VAMPI_MARKER_A_001
+curl -s -i -H "Authorization: Bearer $CAGEBOUNTY_TOKEN_A" \
+  http://127.0.0.1:5000/books/v1/book-alice-001
+echo
+
+# Token B lee book-bob-002 -> debe devolver HTTP 200 con SYNTH_VAMPI_MARKER_B_002
+curl -s -i -H "Authorization: Bearer $CAGEBOUNTY_TOKEN_B" \
+  http://127.0.0.1:5000/books/v1/book-bob-002
+echo
+
+# Control negativo -> debe devolver HTTP 404 con Content-Type: application/json
+curl -s -i -H "Authorization: Bearer $CAGEBOUNTY_TOKEN_A" \
+  http://127.0.0.1:5000/books/v1/book-nonexistent-999
+echo
+```
+
+#### 1.4 Generar el `TestCase`, validar y ejecutar CageBounty
+```bash
+uv run cagebounty init \
+  --output /tmp/vampi-case.json \
+  --port 5000 \
+  --name "Local VAmPI BOLA/IDOR (books)" \
+  --path-template "/books/v1/{resource_id}" \
+  --resource-a-id "book-alice-001" \
+  --resource-b-id "book-bob-002" \
+  --negative-resource-id "book-nonexistent-999" \
+  --marker-a "SYNTH_VAMPI_MARKER_A_001" \
+  --marker-b "SYNTH_VAMPI_MARKER_B_002" \
+  --marker-json-path "secret" \
+  --resource-id-json-path "book_title" \
+  --force
+
+uv run cagebounty validate --config /tmp/vampi-case.json
+
+uv run cagebounty --data-dir /tmp/cb-vampi-data run \
+  --config /tmp/vampi-case.json \
+  --authorized-port 5000
+```
+
+**Resultado observado (Caso 1 — Vulnerable):**
+```text
+Initialized local test case at /tmp/vampi-case.json targeting http://127.0.0.1:5000
+Valid TestCase: Local VAmPI BOLA/IDOR (books)
+Target origin : http://127.0.0.1:5000 (MVP 127.0.0.1-only)
+Config digest : 2aad9506cbb29e2ba39c7c806e4d141e2546ae685f5ee407aa6f9e99a23823f8
+Selected local target: http://127.0.0.1:5000
+Run ID        : 45eba485-097a-4e0c-be9a-48044bbb48ad
+State         : EVALUATED
+Verdict       : CONFIRMED
+Rule ID       : IDOR-CONFIRMED-001
+Reason codes  : POSITIVE_CONTROL_VALID, NEGATIVE_CONTROL_VALID, EXACT_MARKER_B_AT_CONTRACT_PATH
+Evidence dir  : /tmp/cb-vampi-data
+  [1] POSITIVE       status=200   duration=4ms digest=51da5a6a9d9a49c4...
+  [2] NEGATIVE       status=404   duration=2ms digest=dda864e340c09a2d...
+  [3] CROSS_IDENTITY status=200   duration=2ms digest=761fa347fd735237...
+```
+
+#### 1.5 Inspeccionar, verificar SHA-256 y exportar el reporte de divulgación
+```bash
+export RUN_VULN="45eba485-097a-4e0c-be9a-48044bbb48ad" # Reemplaza por tu Run ID
+
+uv run cagebounty --data-dir /tmp/cb-vampi-data inspect --run-id "$RUN_VULN"
+uv run cagebounty --data-dir /tmp/cb-vampi-data verify --run-id "$RUN_VULN"
+
+uv run cagebounty --data-dir /tmp/cb-vampi-data export \
+  --run-id "$RUN_VULN" \
+  --format markdown \
+  --template disclosure \
+  --ai-advisor offline \
+  --output /tmp/vampi-disclosure.md
+
+# Verificar que ningún secreto se persistió en el reporte ni en SQLite/artefactos
+grep -rn "$CAGEBOUNTY_TOKEN_A" /tmp/vampi-disclosure.md /tmp/cb-vampi-data || echo "OK: 0 secretos"
+```
+
+---
+
+### Caso 2 — VAmPI seguro (`vulnerable=0`) → `DISPROVEN` y verificación de remediación
+
+#### 2.1 Reiniciar VAmPI en modo seguro (`vulnerable=0`)
+```bash
+docker stop vampi
+
+docker run -d --rm \
+  --name vampi \
+  -p 127.0.0.1:5000:5000 \
+  -e vulnerable=0 \
+  -e tokentimetolive=600 \
+  erev0s/vampi
+
+curl -s http://127.0.0.1:5000/createdb
+echo
+```
+
+#### 2.2 Recrear usuarios/libros, refrescar tokens y comprobarlos con `curl`
+Repite exactamente los bloques **1.2** y **1.3** (para recrear `synth_alice`, `synth_bob`, `book-alice-001`, `book-bob-002`, obtener los nuevos JWTs en `CAGEBOUNTY_TOKEN_A` / `CAGEBOUNTY_TOKEN_B` y confirmar con `curl` que ambos tokens responden `200` sobre su propio libro y `404` sobre el inexistente).
+
+#### 2.3 Re-ejecutar CageBounty con el mismo `/tmp/vampi-case.json`
+```bash
+uv run cagebounty --data-dir /tmp/cb-vampi-data run \
+  --config /tmp/vampi-case.json \
+  --authorized-port 5000
+```
+
+Con `vulnerable=0`, VAmPI aplica el control de propiedad y devuelve `404` cuando Alice pide `book-bob-002`, por lo que CageBounty produce **`DISPROVEN`** (`IDOR-DISPROVEN-001`).
+
+#### 2.4 Comparar ambas corridas (`CONFIRMED -> DISPROVEN`)
+```bash
+export RUN_SAFE="5b250c88-ecc9-427e-8902-7e97b1eea6e7" # Reemplaza por tu segundo Run ID
+
+uv run cagebounty --data-dir /tmp/cb-vampi-data compare \
+  --run-a "$RUN_VULN" \
+  --run-b "$RUN_SAFE" \
+  --format markdown
+```
+
+**Resultado observado (comparación real Caso 1 vs. Caso 2):**
+```markdown
+- **Run A:** `45eba485-097a-4e0c-be9a-48044bbb48ad` — `CONFIRMED` (`IDOR-CONFIRMED-001`, integrity=`True`)
+- **Run B:** `5b250c88-ecc9-427e-8902-7e97b1eea6e7` — `DISPROVEN` (`IDOR-DISPROVEN-001`, integrity=`True`)
+- **Verdict Transition:** `CONFIRMED -> DISPROVEN`
+- **Config Changed:** `False`
+- **Summary:** `Verdict transitioned CONFIRMED -> DISPROVEN (remediation verified under identical config and valid controls).`
+
+| Control | Status A | Status B | Status Changed | Body Digest Changed | Truncated (A->B) | Errors (A->B) |
+|---|---|---|---|---|---|---|
+| `POSITIVE` | `200` | `200` | `False` | `False` | `False -> False` | `None -> None` |
+| `NEGATIVE` | `404` | `404` | `False` | `False` | `False -> False` | `None -> None` |
+| `CROSS_IDENTITY` | `200` | `404` | `True` | `True` | `False -> False` | `None -> None` |
+```
+
+Observa lo que demuestra esa tabla:
+- **`Config Changed: False`**: ambas corridas usaron exactamente el mismo `TestCase` (`config_digest` idéntico).
+- **`POSITIVE` y `NEGATIVE` intactos**: mismo código HTTP y mismo `body_digest` SHA-256 en ambas corridas.
+- **`CROSS_IDENTITY` cambió `200 -> 404` y `Body Digest Changed = True`**: la vulnerabilidad dejó de exponer el marcador de Bob bajo controles válidos e íntegros.
+
+#### 2.5 Limpieza del entorno VAmPI
+```bash
+docker stop vampi
+uv run cagebounty --data-dir /tmp/cb-vampi-data purge --all --confirm
+unset CAGEBOUNTY_TOKEN_A CAGEBOUNTY_TOKEN_B RUN_VULN RUN_SAFE
+```
+
+---
+
+## 7. Solución de problemas frecuentes
+
+- **`POSITIVE_CONTROL_INVALID` (`status=401`):** En VAmPI los JWT expiran en 60 segundos por defecto. Levanta el contenedor con `-e tokentimetolive=600` y vuelve a hacer login antes de ejecutar `cagebounty run`.
+- **`Error: explicit local target authorization is required` (exit `2`):** `cagebounty run` falla cerrado si no indicas `--authorized-port <PORT>` (coincidiendo exactamente con `target_origin`) o `--mock-mode {secure,vulnerable}`.
+- **`unrecognized arguments: --data-dir`:** `--data-dir` es una opción **global** y debe ir **antes** del subcomando (`cagebounty --data-dir /tmp/dir runs`, no `cagebounty runs --data-dir /tmp/dir`).
+- **`UNRESOLVED` tras un `401` o `403` inesperado en otro lab local:** Revisa `fixture_contract` en tu archivo JSON (`disproven_expected_statuses`, `negative_expected_statuses`, `marker_json_path`, `expected_content_type_prefix`). CageBounty nunca asume un hallazgo si la respuesta no cumple el contrato exacto.
+- **Exit code `1` en `verify`, `inspect`, `export` o `compare`:** Algún archivo en `bodies/` o registro en SQLite no coincide con su SHA-256 o con la re-evaluación determinista. CageBounty fuerza el veredicto efectivo a `UNRESOLVED` (`IDOR-UNRESOLVED-INTEGRITY`).
+- **¿Por qué no funciona directo contra DVWA clásico?** DVWA utiliza cookies de sesión PHP (`PHPSESSID`), query strings (`?id=1`), formularios `POST` y respuestas `text/html`. El MVP de CageBounty está acotado a APIs REST JSON locales (`127.0.0.1`), `GET` con parámetro en path y `Authorization: Bearer <token>`.

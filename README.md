@@ -4,6 +4,9 @@ Evidence-first, local-first security research assistant focused on deterministic
 
 > Status: Phase 5 complete (all roadmap phases 0–5 implemented: deterministic core, local `127.0.0.1` mock fixture, constrained `httpx` transport, three-control orchestrator, SQLite/content-addressed evidence store, Markdown/JSON & responsible-disclosure reports, optional contained AI advisor, multi-run comparison, enhanced test-case authoring, and read-only manual scope import).
 
+- **Manual de uso detallado (con guía paso a paso contra VAmPI):** [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
+- **Architecture Decision Records (ADRs):** [docs/adr/](docs/adr/)
+
 ## Safety & Integrity Guarantees
 
 - **Local-only MVP (`127.0.0.1` only):** No public internet targets, no hostnames (including `localhost`), no IPv6, and no DNS resolution in MVP.

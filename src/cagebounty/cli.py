@@ -16,8 +16,14 @@ from uuid import UUID
 
 from cagebounty import __version__
 from cagebounty.ai.containment import AiContainmentEngine
-from cagebounty.ai.interface import SafeAdvisoryReport
+from cagebounty.ai.interface import AiAdvisor, SafeAdvisoryReport
 from cagebounty.ai.local_advisor import OfflineDeterministicAdvisor
+from cagebounty.authoring.capture_import import (
+    CaptureImportError,
+    import_capture_drafts,
+    render_capture_draft_json,
+    render_capture_draft_text,
+)
 from cagebounty.config.authoring import (
     build_test_case_template,
     parse_body_template_json,
@@ -37,6 +43,11 @@ from cagebounty.evidence.store import (
     effective_verdict_for_run,
 )
 from cagebounty.fixtures.mock_target import LocalMockServer, MockMode, MockTargetConfig
+from cagebounty.llm_clients.http_clients import (
+    LlmClientError,
+    build_ollama_advisor,
+    build_openai_compat_advisor,
+)
 from cagebounty.policy.program_scope import (
     ProgramScopeError,
     import_program_scope_document,
@@ -372,14 +383,75 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--output", type=Path, required=True, help="Report output path.")
     p_export.add_argument(
         "--ai-advisor",
-        choices=("disabled", "offline"),
+        choices=("disabled", "offline", "ollama", "openai-compat"),
         default="disabled",
         help="Optional non-authoritative AI commentary mode (default: disabled).",
+    )
+    p_export.add_argument(
+        "--ai-model",
+        default=None,
+        help="Model identifier for opt-in ollama/openai-compat advisors (default: llama3.2).",
+    )
+    p_export.add_argument(
+        "--ai-endpoint",
+        default=None,
+        help=(
+            "Endpoint URL for opt-in LLM advisor "
+            "(ollama: http://127.0.0.1:<port>/api/chat; openai-compat: https://...)."
+        ),
+    )
+    p_export.add_argument(
+        "--ai-api-key-env",
+        default="CAGEBOUNTY_AI_API_KEY",
+        help="Environment variable name holding the runtime API key for openai-compat.",
     )
     p_export.add_argument(
         "--force",
         action="store_true",
         help="Overwrite the output report file if it already exists.",
+    )
+
+    p_draft = sub.add_parser(
+        "draft-from-capture",
+        help=(
+            "Draft redacted TestCase v2 files from an offline HAR or Burp XML capture "
+            "(never persists secrets or enables live testing)."
+        ),
+    )
+    p_draft.add_argument(
+        "--file",
+        type=Path,
+        required=True,
+        help="Path to local HAR (.har/.json) or Burp Suite XML (.xml) capture.",
+    )
+    p_draft.add_argument(
+        "--target-port",
+        type=int,
+        default=None,
+        help="Optional local 127.0.0.1 target port override for generated drafts.",
+    )
+    p_draft.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to write drafted TestCase v2 JSON files and suite.json.",
+    )
+    p_draft.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Summary output format (default: text).",
+    )
+    p_draft.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional summary output file path (prints to stdout when omitted).",
+    )
+    p_draft.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing files in --output-dir or --output.",
     )
 
     p_compare = sub.add_parser(
@@ -830,6 +902,33 @@ def _cmd_verify(raw_run_id: str, *, data_dir: Path) -> int:
     return 0 if report.all_valid else 1
 
 
+def _build_opt_in_advisor(
+    *,
+    ai_advisor: str,
+    ai_model: str | None,
+    ai_endpoint: str | None,
+    ai_api_key_env: str,
+) -> AiAdvisor:
+    if ai_advisor == "offline":
+        return OfflineDeterministicAdvisor()
+    if ai_advisor == "ollama":
+        return build_ollama_advisor(
+            model=ai_model or "llama3.2",
+            endpoint=ai_endpoint or "http://127.0.0.1:11434/api/chat",
+        )
+    if ai_advisor == "openai-compat":
+        if not ai_model or not ai_endpoint:
+            raise LlmClientError(
+                "--ai-advisor openai-compat requires both --ai-model and --ai-endpoint"
+            )
+        return build_openai_compat_advisor(
+            model=ai_model,
+            endpoint=ai_endpoint,
+            api_key_env=ai_api_key_env,
+        )
+    raise LlmClientError(f"Unsupported AI advisor mode: {ai_advisor!r}")
+
+
 def _cmd_export(
     raw_run_id: str,
     *,
@@ -838,6 +937,9 @@ def _cmd_export(
     output: Path,
     force: bool,
     ai_advisor: str,
+    ai_model: str | None = None,
+    ai_endpoint: str | None = None,
+    ai_api_key_env: str = "CAGEBOUNTY_AI_API_KEY",
     data_dir: Path,
 ) -> int:
     run_id = _parse_uuid(raw_run_id)
@@ -886,11 +988,11 @@ def _cmd_export(
                 )
 
             advisory: SafeAdvisoryReport | None = None
-            if ai_advisor == "offline":
+            if ai_advisor != "disabled":
                 if not integrity.all_valid:
                     advisory = SafeAdvisoryReport(
                         ai_enabled=True,
-                        provider_name="offline",
+                        provider_name=ai_advisor,
                         fixed_deterministic_verdict=VerdictStatus.UNRESOLVED,
                         summary=(
                             "AI commentary was withheld because run integrity verification "
@@ -901,12 +1003,18 @@ def _cmd_export(
                         ),
                     )
                 else:
+                    advisor_impl = _build_opt_in_advisor(
+                        ai_advisor=ai_advisor,
+                        ai_model=ai_model,
+                        ai_endpoint=ai_endpoint,
+                        ai_api_key_env=ai_api_key_env,
+                    )
                     tc = render_bundle.test_case
                     advisory_policy = ScopePolicy.from_test_case(
                         tc, authorized_mock_port=tc.target_port
                     )
                     engine = AiContainmentEngine(
-                        advisor=OfflineDeterministicAdvisor(),
+                        advisor=advisor_impl,
                         scope_policy=advisory_policy,
                         test_plan=build_test_plan(tc),
                         enabled=True,
@@ -930,7 +1038,7 @@ def _cmd_export(
             _atomic_write_text(output, rendered, force=force, mode=0o600)
             if will_mark_exported:
                 store.mark_exported(run_id)
-    except (EvidenceStoreError, sqlite3.Error, OSError, ValueError) as exc:
+    except (EvidenceStoreError, LlmClientError, sqlite3.Error, OSError, ValueError) as exc:
         print(f"Error: {sanitize_untrusted_text(exc)}", file=sys.stderr)
         return 2
 
@@ -939,6 +1047,78 @@ def _cmd_export(
         f"to {sanitize_untrusted_text(output)}"
     )
     return 0 if integrity.all_valid else 1
+
+
+def _cmd_draft_from_capture(
+    source_file: Path,
+    *,
+    target_port: int | None,
+    output_dir: Path | None,
+    fmt: str,
+    output: Path | None,
+    force: bool,
+) -> int:
+    if output is not None:
+        if output.is_symlink():
+            print(f"Error: refusing to write draft report to symlink: {output}", file=sys.stderr)
+            return 2
+        if output.exists() and not force:
+            print(
+                f"Error: {output} already exists. Pass --force to overwrite.",
+                file=sys.stderr,
+            )
+            return 2
+    if output_dir is not None and output_dir.is_symlink():
+        print(f"Error: refusing symlinked output directory: {output_dir}", file=sys.stderr)
+        return 2
+
+    try:
+        report = import_capture_drafts(source_file, target_port=target_port)
+    except (CaptureImportError, ValueError) as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    if output_dir is not None and report.drafts:
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            suite_entries: list[str] = []
+            for draft in report.drafts:
+                filename = f"{draft.draft_id}.json"
+                dest = output_dir / filename
+                body = json.dumps(draft.test_case.model_dump(mode="json"), indent=2) + "\n"
+                _atomic_write_text(dest, body, force=force, mode=0o600)
+                suite_entries.append(filename)
+            suite_payload = {
+                "schema_version": 1,
+                "name": f"Drafted Suite ({source_file.stem})",
+                "test_cases": suite_entries,
+            }
+            _atomic_write_text(
+                output_dir / "suite.json",
+                json.dumps(suite_payload, indent=2) + "\n",
+                force=force,
+                mode=0o600,
+            )
+        except OSError as exc:
+            print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+            return 2
+
+    rendered = (
+        render_capture_draft_json(report)
+        if fmt == "json"
+        else render_capture_draft_text(report)
+    )
+    if output is not None:
+        try:
+            _atomic_write_text(output, rendered, force=force, mode=0o600)
+        except OSError as exc:
+            print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+            return 2
+        print(f"Exported {fmt} capture draft report to {sanitize_untrusted_text(output)}")
+    else:
+        print(rendered, end="")
+
+    return 0
 
 
 def _cmd_compare(
@@ -1158,7 +1338,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             output=args.output,
             force=args.force,
             ai_advisor=args.ai_advisor,
+            ai_model=args.ai_model,
+            ai_endpoint=args.ai_endpoint,
+            ai_api_key_env=args.ai_api_key_env,
             data_dir=data_dir,
+        )
+    if args.command == "draft-from-capture":
+        return _cmd_draft_from_capture(
+            args.file,
+            target_port=args.target_port,
+            output_dir=args.output_dir,
+            fmt=args.format,
+            output=args.output,
+            force=args.force,
         )
     if args.command == "compare":
         return _cmd_compare(

@@ -1,0 +1,840 @@
+"""Offline redacted HAR and Burp XML capture importer -> TestCase v2 drafts (ADR-0010).
+
+Security invariants:
+- Bounded regular-file read with O_NOFOLLOW (<= 5 MiB) and strict UTF-8 decoding.
+- Rejects XML DTD/ENTITY declarations before parsing (prevents XXE / billion laughs).
+- Extracts auth schemes and scrubs every observed credential through Redactor immediately.
+- Never persists captured tokens, cookies, API keys, or response PII into generated drafts.
+- Never enables live testing (live_testing_enabled is structurally False on draft reports).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import stat
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import parse_qsl, urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from cagebounty.config.authoring import build_test_case_template
+from cagebounty.config.schema import (
+    AuthScheme,
+    HttpMethod,
+    JsonPathSegment,
+    ResponseMode,
+    TestCase,
+    validate_path_template,
+)
+from cagebounty.policy.redaction import Redactor, sanitize_untrusted_text
+
+MAX_CAPTURE_BYTES = 5 * 1024 * 1024  # 5 MiB hard cap on offline captures
+_MAX_CAPTURE_ENTRIES = 500
+_MAX_DRAFTS = 64
+
+_STATIC_EXTENSIONS = frozenset(
+    {
+        ".js",
+        ".mjs",
+        ".css",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".svg",
+        ".ico",
+        ".webp",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".eot",
+        ".map",
+        ".mp4",
+        ".mp3",
+    }
+)
+_VERSION_SEG_RE = re.compile(r"^v[0-9]+$", re.IGNORECASE)
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
+)
+_NUMERIC_ID_RE = re.compile(r"^[0-9]{1,18}$")
+_SAFE_RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SAFE_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_ID_KEY_HINTS = (
+    "id",
+    "resource_id",
+    "resourceid",
+    "user_id",
+    "userid",
+    "account_id",
+    "accountid",
+    "order_id",
+    "orderid",
+    "book_id",
+    "bookid",
+    "book_title",
+    "item_id",
+    "itemid",
+    "doc_id",
+    "docid",
+    "object_id",
+    "objectid",
+    "uid",
+    "pid",
+)
+_MARKER_KEY_HINTS = (
+    "marker",
+    "secret",
+    "email",
+    "private",
+    "note",
+    "notes",
+    "content",
+    "phone",
+    "address",
+    "profile",
+    "bio",
+    "description",
+    "message",
+)
+_AUTH_HEADER_CANDIDATES = (
+    "x-api-key",
+    "x-auth-token",
+    "x-session-token",
+    "x-access-token",
+    "api-key",
+    "apikey",
+)
+_AUTH_COOKIE_HINTS = (
+    "session",
+    "sessionid",
+    "sid",
+    "phpsessid",
+    "connect.sid",
+    "jsessionid",
+    "jwt",
+    "token",
+    "auth",
+)
+_XML_UNSAFE_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+class CaptureImportError(ValueError):
+    """Raised when an offline HAR or Burp XML capture cannot be safely parsed."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedExchange:
+    method: str
+    url: str
+    request_headers: tuple[tuple[str, str], ...]
+    request_body: str | None
+    response_status: int | None
+    response_headers: tuple[tuple[str, str], ...]
+    response_body: str | None
+
+
+class DraftCandidate(BaseModel):
+    """Single sanitized TestCase v2 draft inferred from an offline HTTP capture."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    draft_id: str = Field(min_length=1, max_length=64)
+    observed_origin: str = Field(min_length=1, max_length=256)
+    observed_method: HttpMethod
+    observed_path_template: str = Field(min_length=1, max_length=256)
+    parameter_location: Literal["path", "query", "body"]
+    detected_auth_scheme: AuthScheme
+    test_case: TestCase
+    notes: tuple[str, ...] = ()
+
+
+class CaptureDraftReport(BaseModel):
+    """Read-only draft generation summary from an offline HAR or Burp XML capture."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    schema_version: Literal[1] = 1
+    source_format: Literal["har", "burp_xml"]
+    source_digest: str = Field(min_length=64, max_length=64)
+    entries_inspected: int = Field(ge=0)
+    skipped_count: int = Field(ge=0)
+    truncated: bool = False
+    drafts: tuple[DraftCandidate, ...] = ()
+    live_testing_enabled: Literal[False] = False
+
+
+def _read_bounded_capture(path: Path) -> bytes:
+    if path.is_symlink():
+        raise CaptureImportError("Refusing symlinked capture file")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), os.O_RDONLY | nofollow | nonblock)
+    except FileNotFoundError as exc:
+        raise CaptureImportError(f"Capture file not found: {path}") from exc
+    except OSError as exc:
+        raise CaptureImportError(f"Unable to open capture file safely: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CaptureImportError("Capture file must be a regular file")
+        if st.st_size > MAX_CAPTURE_BYTES:
+            raise CaptureImportError(
+                f"Capture file exceeds maximum allowed size ({MAX_CAPTURE_BYTES} bytes)"
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(MAX_CAPTURE_BYTES + 1)
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+    if len(data) > MAX_CAPTURE_BYTES:
+        raise CaptureImportError(
+            f"Capture file exceeds maximum allowed size ({MAX_CAPTURE_BYTES} bytes)"
+        )
+    if not data:
+        raise CaptureImportError("Capture file is empty")
+    return data
+
+
+def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise CaptureImportError(f"Duplicate JSON key in capture: {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _reject_json_constants(token: str) -> Any:
+    raise CaptureImportError(f"Non-standard JSON constant in capture: {token!r}")
+
+
+def _parse_har_exchanges(raw_text: str) -> tuple[list[_ParsedExchange], bool]:
+    try:
+        parsed = json.loads(
+            raw_text,
+            object_pairs_hook=_reject_dup_keys,
+            parse_constant=_reject_json_constants,
+        )
+    except CaptureImportError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+        raise CaptureImportError(f"Invalid HAR JSON: {exc}") from exc
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("log"), dict):
+        raise CaptureImportError("HAR root must contain a 'log' object")
+    entries = parsed["log"].get("entries")
+    if not isinstance(entries, list):
+        raise CaptureImportError("HAR 'log.entries' must be an array")
+
+    truncated = len(entries) > _MAX_CAPTURE_ENTRIES
+    exchanges: list[_ParsedExchange] = []
+    for entry in entries[:_MAX_CAPTURE_ENTRIES]:
+        if not isinstance(entry, dict):
+            continue
+        req = entry.get("request")
+        resp = entry.get("response")
+        if not isinstance(req, dict):
+            continue
+        method = str(req.get("method", "")).upper().strip()
+        url = str(req.get("url", "")).strip()
+        if not method or not url:
+            continue
+
+        req_headers_list: list[tuple[str, str]] = []
+        raw_req_hdrs = req.get("headers")
+        if isinstance(raw_req_hdrs, list):
+            for h in raw_req_hdrs:
+                if isinstance(h, dict) and isinstance(h.get("name"), str):
+                    req_headers_list.append((h["name"], str(h.get("value", ""))))
+        # Also honor HAR structured cookies if Cookie header was omitted
+        has_cookie_hdr = any(k.lower() == "cookie" for k, _ in req_headers_list)
+        raw_cookies = req.get("cookies")
+        if not has_cookie_hdr and isinstance(raw_cookies, list):
+            pairs = [
+                f"{c['name']}={c.get('value', '')}"
+                for c in raw_cookies
+                if isinstance(c, dict) and isinstance(c.get("name"), str)
+            ]
+            if pairs:
+                req_headers_list.append(("Cookie", "; ".join(pairs)))
+
+        req_body: str | None = None
+        post_data = req.get("postData")
+        if isinstance(post_data, dict) and isinstance(post_data.get("text"), str):
+            req_body = post_data["text"]
+
+        resp_status: int | None = None
+        resp_headers_list: list[tuple[str, str]] = []
+        resp_body: str | None = None
+        if isinstance(resp, dict):
+            raw_status = resp.get("status")
+            if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+                resp_status = raw_status
+            raw_resp_hdrs = resp.get("headers")
+            if isinstance(raw_resp_hdrs, list):
+                for h in raw_resp_hdrs:
+                    if isinstance(h, dict) and isinstance(h.get("name"), str):
+                        resp_headers_list.append((h["name"], str(h.get("value", ""))))
+            content = resp.get("content")
+            if isinstance(content, dict) and isinstance(content.get("text"), str):
+                text_val = content["text"]
+                if str(content.get("encoding", "")).lower() == "base64":
+                    try:
+                        resp_body = base64.b64decode(text_val).decode("utf-8", errors="replace")
+                    except ValueError:
+                        resp_body = None
+                else:
+                    resp_body = text_val
+
+        exchanges.append(
+            _ParsedExchange(
+                method=method,
+                url=url,
+                request_headers=tuple(req_headers_list),
+                request_body=req_body,
+                response_status=resp_status,
+                response_headers=tuple(resp_headers_list),
+                response_body=resp_body,
+            )
+        )
+    return exchanges, truncated
+
+
+def _decode_raw_http_message(raw_text: str) -> tuple[str, tuple[tuple[str, str], ...], str | None]:
+    sep = "\r\n\r\n" if "\r\n\r\n" in raw_text else "\n\n"
+    if sep in raw_text:
+        head, body = raw_text.split(sep, 1)
+    else:
+        head, body = raw_text, ""
+    lines = head.splitlines()
+    start_line = lines[0].strip() if lines else ""
+    headers: list[tuple[str, str]] = []
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers.append((k.strip(), v.strip()))
+    return start_line, tuple(headers), (body if body else None)
+
+
+def _decode_burp_element_text(elem: ET.Element | None) -> str | None:
+    if elem is None or elem.text is None:
+        return None
+    raw = elem.text.strip()
+    if not raw:
+        return None
+    if elem.attrib.get("base64", "false").lower() == "true":
+        try:
+            return base64.b64decode(raw).decode("utf-8", errors="replace")
+        except ValueError as exc:
+            raise CaptureImportError("Invalid base64 payload in Burp XML item") from exc
+    return raw
+
+
+def _parse_burp_xml_exchanges(raw_text: str) -> tuple[list[_ParsedExchange], bool]:
+    if _XML_UNSAFE_RE.search(raw_text) is not None:
+        raise CaptureImportError("Refusing XML capture containing DOCTYPE or ENTITY declarations")
+    try:
+        root = ET.fromstring(raw_text)
+    except ET.ParseError as exc:
+        raise CaptureImportError(f"Invalid Burp XML capture: {exc}") from exc
+
+    if root.tag != "items":
+        raise CaptureImportError("Burp XML root element must be <items>")
+
+    items = root.findall("item")
+    truncated = len(items) > _MAX_CAPTURE_ENTRIES
+    exchanges: list[_ParsedExchange] = []
+    for item in items[:_MAX_CAPTURE_ENTRIES]:
+        url = (item.findtext("url") or "").strip()
+        method = (item.findtext("method") or "").strip().upper()
+        req_raw = _decode_burp_element_text(item.find("request"))
+        resp_raw = _decode_burp_element_text(item.find("response"))
+
+        req_headers: tuple[tuple[str, str], ...] = ()
+        req_body: str | None = None
+        if req_raw:
+            start_line, req_headers, req_body = _decode_raw_http_message(req_raw)
+            if not method and start_line:
+                method = start_line.split(" ", 1)[0].upper()
+
+        resp_status: int | None = None
+        resp_headers: tuple[tuple[str, str], ...] = ()
+        resp_body: str | None = None
+        raw_status = (item.findtext("status") or "").strip()
+        if raw_status.isdigit():
+            resp_status = int(raw_status)
+        if resp_raw:
+            resp_start, resp_headers, resp_body = _decode_raw_http_message(resp_raw)
+            if resp_status is None:
+                parts = resp_start.split(" ")
+                if len(parts) >= 2 and parts[1].isdigit():
+                    resp_status = int(parts[1])
+
+        if method and url:
+            exchanges.append(
+                _ParsedExchange(
+                    method=method,
+                    url=url,
+                    request_headers=req_headers,
+                    request_body=req_body,
+                    response_status=resp_status,
+                    response_headers=resp_headers,
+                    response_body=resp_body,
+                )
+            )
+    return exchanges, truncated
+
+
+def _detect_auth_and_secrets(
+    headers: tuple[tuple[str, str], ...],
+) -> tuple[AuthScheme, str | None, str | None, list[str]]:
+    secrets_found: list[str] = []
+    bearer_detected = False
+    custom_header: str | None = None
+    cookie_name: str | None = None
+
+    for name, value in headers:
+        lower = name.lower().strip()
+        stripped_val = value.strip()
+        if not stripped_val:
+            continue
+        if lower == "authorization":
+            secrets_found.append(stripped_val)
+            if stripped_val.lower().startswith("bearer "):
+                token = stripped_val[7:].strip()
+                if token:
+                    secrets_found.append(token)
+                bearer_detected = True
+            elif custom_header is None:
+                custom_header = "Authorization"
+        elif lower in _AUTH_HEADER_CANDIDATES:
+            secrets_found.append(stripped_val)
+            if custom_header is None and _SAFE_HEADER_NAME_RE.fullmatch(name.strip()):
+                custom_header = name.strip()
+        elif lower == "cookie":
+            fallback_cookie: str | None = None
+            for part in stripped_val.split(";"):
+                if "=" not in part:
+                    continue
+                c_name, c_val = part.split("=", 1)
+                c_name = c_name.strip()
+                c_val = c_val.strip()
+                if c_val:
+                    secrets_found.append(c_val)
+                if not _SAFE_COOKIE_NAME_RE.fullmatch(c_name):
+                    continue
+                if any(hint in c_name.lower() for hint in _AUTH_COOKIE_HINTS):
+                    if cookie_name is None:
+                        cookie_name = c_name
+                elif fallback_cookie is None and len(c_val) >= 4:
+                    fallback_cookie = c_name
+            if cookie_name is None and fallback_cookie is not None:
+                cookie_name = fallback_cookie
+
+    if bearer_detected:
+        return "bearer", None, None, secrets_found
+    if custom_header is not None:
+        return "header", custom_header, None, secrets_found
+    if cookie_name is not None:
+        return "cookie", None, cookie_name, secrets_found
+    return "bearer", None, None, secrets_found
+
+
+def _looks_like_id_segment(segment: str) -> bool:
+    if not _SAFE_RESOURCE_ID_RE.fullmatch(segment):
+        return False
+    if _VERSION_SEG_RE.fullmatch(segment):
+        return False
+    if _NUMERIC_ID_RE.fullmatch(segment) or _UUID_RE.fullmatch(segment):
+        return True
+    # Hyphenated/underscored identifier containing digits (e.g. 'book-alice-001', 'res-a-001')
+    return any(ch.isdigit() for ch in segment) and any(ch.isalpha() for ch in segment)
+
+
+def _looks_like_id_key(key: str) -> bool:
+    lower = key.lower()
+    return lower in _ID_KEY_HINTS or lower.endswith("_id") or lower.endswith("id")
+
+
+def _parameterize_path(path: str) -> tuple[str, str | None]:
+    segments = [seg for seg in path.split("/") if seg]
+    if not segments:
+        return path, None
+    # Scan from the end so '/api/v1/resources/res-a-001' replaces 'res-a-001'
+    for idx in range(len(segments) - 1, -1, -1):
+        seg = segments[idx]
+        if _looks_like_id_segment(seg):
+            new_segs = list(segments)
+            new_segs[idx] = "{resource_id}"
+            candidate = "/" + "/".join(new_segs)
+            try:
+                validate_path_template(candidate)
+            except ValueError:
+                return path, None
+            return candidate, seg
+    return path, None
+
+
+def _parameterize_query(raw_query: str) -> tuple[dict[str, str] | None, str | None]:
+    if not raw_query:
+        return None, None
+    pairs = parse_qsl(raw_query, keep_blank_values=False)
+    if not pairs or len(pairs) > 16:
+        return None, None
+    template: dict[str, str] = {}
+    observed_id: str | None = None
+    for key, val in pairs:
+        if key in template:
+            return None, None
+        if observed_id is None and (
+            (_looks_like_id_key(key) and _SAFE_RESOURCE_ID_RE.fullmatch(val))
+            or _looks_like_id_segment(val)
+        ):
+            template[key] = "{resource_id}"
+            observed_id = val
+        else:
+            template[key] = val
+    if observed_id is None:
+        return None, None
+    return template, observed_id
+
+
+def _parameterize_json_body(
+    raw_body: str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if not raw_body:
+        return None, None
+    try:
+        parsed = json.loads(raw_body)
+    except (json.JSONDecodeError, ValueError):
+        return None, None
+    if not isinstance(parsed, dict) or not parsed:
+        return None, None
+
+    found_id: list[str] = []
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                if (
+                    not found_id
+                    and isinstance(k, str)
+                    and _looks_like_id_key(k)
+                    and isinstance(v, (str, int))
+                    and not isinstance(v, bool)
+                ):
+                    str_v = str(v)
+                    if _SAFE_RESOURCE_ID_RE.fullmatch(str_v):
+                        found_id.append(str_v)
+                        out[k] = "{resource_id}"
+                        continue
+                out[k] = _walk(v)
+            return out
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        return node
+
+    replaced = _walk(parsed)
+    if not found_id:
+        return None, None
+    return replaced, found_id[0]
+
+
+def _infer_response_contract(
+    response_headers: tuple[tuple[str, str], ...],
+    response_body: str | None,
+    observed_id: str,
+) -> tuple[ResponseMode, str, str, str | None]:
+    content_type = "application/json"
+    for k, v in response_headers:
+        if k.lower() == "content-type":
+            media = v.split(";", 1)[0].strip().lower()
+            if media and "/" in media:
+                content_type = media
+            break
+
+    if content_type in ("text/plain", "text/html"):
+        return "text_exact", content_type, "resource.marker", None
+
+    marker_path = "resource.marker"
+    id_path: str | None = None
+    if response_body:
+        try:
+            parsed = json.loads(response_body)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            candidates: list[tuple[int, str]] = []
+            matched_id_paths: list[str] = []
+
+            def _scan(node: Any, prefix: tuple[JsonPathSegment, ...]) -> None:
+                if len(prefix) > 6:
+                    return
+                if isinstance(node, dict):
+                    for k, v in node.items():
+                        if not isinstance(k, str) or not k.strip() or "." in k:
+                            continue
+                        new_prefix = (*prefix, k)
+                        dotted = ".".join(
+                            f"[{p}]" if isinstance(p, int) else p for p in new_prefix
+                        )
+                        if isinstance(v, (str, int)) and not isinstance(v, bool):
+                            if str(v) == observed_id and not matched_id_paths:
+                                matched_id_paths.append(dotted)
+                            elif isinstance(v, str) and len(v.strip()) >= 3:
+                                score = 2 if any(h in k.lower() for h in _MARKER_KEY_HINTS) else 1
+                                candidates.append((score, dotted))
+                        elif isinstance(v, (dict, list)):
+                            _scan(v, new_prefix)
+                elif isinstance(node, list) and node:
+                    _scan(node[0], (*prefix, 0))
+
+            _scan(parsed, ())
+            if matched_id_paths:
+                id_path = matched_id_paths[0]
+            if candidates:
+                candidates.sort(key=lambda item: (-item[0], len(item[1])))
+                marker_path = candidates[0][1]
+
+    return "json_path", "application/json", marker_path, id_path
+
+
+def _derive_distinct_resource_ids(observed_id: str) -> tuple[str, str, str]:
+    res_a = observed_id if _SAFE_RESOURCE_ID_RE.fullmatch(observed_id) else "resource-a"
+    if _NUMERIC_ID_RE.fullmatch(res_a):
+        res_b = str(int(res_a) + 1)
+        res_neg = "999999999" if res_a != "999999999" else "999999998"
+    else:
+        res_b = f"{res_a[:56]}-other"
+        res_neg = "resource-nonexistent-999"
+    if res_b == res_a:
+        res_b = "resource-b-002"
+    if res_neg in (res_a, res_b):
+        res_neg = "resource-missing-999"
+    return res_a, res_b, res_neg
+
+
+def _slugify_name(method: str, path_template: str, index: int) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", path_template.lower()).strip("-")
+    cleaned = cleaned[:36] or "endpoint"
+    return f"{index:02d}-{method.lower()}-{cleaned}"
+
+
+def import_capture_drafts(
+    path: Path,
+    *,
+    target_port: int | None = None,
+) -> CaptureDraftReport:
+    """Parse a local HAR or Burp XML capture into redacted TestCase v2 drafts."""
+    raw_bytes = _read_bounded_capture(path)
+    source_digest = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        raw_text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise CaptureImportError("Capture file must be valid UTF-8 text") from exc
+
+    stripped = raw_text.lstrip()
+    if path.suffix.lower() == ".xml" or stripped.startswith("<"):
+        source_format: Literal["har", "burp_xml"] = "burp_xml"
+        exchanges, truncated = _parse_burp_xml_exchanges(raw_text)
+    else:
+        source_format = "har"
+        exchanges, truncated = _parse_har_exchanges(raw_text)
+
+    drafts: list[DraftCandidate] = []
+    seen_signatures: set[tuple[str, str, tuple[str, ...], str]] = set()
+    skipped = 0
+
+    for ex in exchanges:
+        if ex.method not in ("GET", "POST"):
+            skipped += 1
+            continue
+        parsed_url = urlsplit(ex.url)
+        if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+            skipped += 1
+            continue
+        lower_path = parsed_url.path.lower()
+        if any(lower_path.endswith(ext) for ext in _STATIC_EXTENSIONS):
+            skipped += 1
+            continue
+
+        auth_scheme, auth_header, auth_cookie, secrets_found = _detect_auth_and_secrets(
+            ex.request_headers
+        )
+        redactor = Redactor(secrets_found)
+
+        # Build safe observed_origin (never includes userinfo or secrets)
+        if parsed_url.port is not None:
+            observed_origin = f"{parsed_url.scheme}://{parsed_url.hostname}:{parsed_url.port}"
+        else:
+            observed_origin = f"{parsed_url.scheme}://{parsed_url.hostname}"
+
+        effective_port = target_port
+        if effective_port is None:
+            if (
+                parsed_url.scheme == "http"
+                and parsed_url.hostname == "127.0.0.1"
+                and parsed_url.port is not None
+            ):
+                effective_port = parsed_url.port
+            else:
+                effective_port = 8765
+
+        path_template = parsed_url.path
+        query_template: dict[str, str] | None = None
+        body_template: dict[str, Any] | None = None
+        param_location: Literal["path", "query", "body"] | None = None
+        observed_id: str | None = None
+
+        if ex.method == "POST":
+            body_template, observed_id = _parameterize_json_body(ex.request_body)
+            if body_template is not None and observed_id is not None:
+                param_location = "body"
+        else:
+            q_tpl, q_id = _parameterize_query(parsed_url.query)
+            if q_tpl is not None and q_id is not None:
+                query_template = q_tpl
+                observed_id = q_id
+                param_location = "query"
+            else:
+                p_tpl, p_id = _parameterize_path(parsed_url.path)
+                if p_id is not None:
+                    path_template = p_tpl
+                    observed_id = p_id
+                    param_location = "path"
+
+        if param_location is None or observed_id is None:
+            skipped += 1
+            continue
+
+        try:
+            validate_path_template(path_template)
+        except ValueError:
+            skipped += 1
+            continue
+
+        sig = (
+            ex.method,
+            path_template,
+            tuple(sorted(query_template.keys())) if query_template else (),
+            param_location,
+        )
+        if sig in seen_signatures:
+            skipped += 1
+            continue
+        seen_signatures.add(sig)
+
+        if len(drafts) >= _MAX_DRAFTS:
+            truncated = True
+            break
+
+        response_mode, content_type, marker_path, id_path = _infer_response_contract(
+            ex.response_headers, ex.response_body, observed_id
+        )
+        res_a, res_b, res_neg = _derive_distinct_resource_ids(observed_id)
+        draft_idx = len(drafts) + 1
+        draft_id = _slugify_name(ex.method, path_template, draft_idx)
+        method_typed: HttpMethod = "POST" if ex.method == "POST" else "GET"
+
+        notes: list[str] = [
+            f"Inferred from {source_format} capture ({param_location} parameter).",
+            "Review resource_b_id, synthetic markers, and marker_json_path before running.",
+        ]
+        if observed_origin != f"http://127.0.0.1:{effective_port}":
+            clean_origin = sanitize_untrusted_text(redactor.redact_text(observed_origin))
+            notes.append(
+                f"Capture targeted {clean_origin}; local draft mapped to "
+                f"http://127.0.0.1:{effective_port} (live testing disabled)."
+            )
+
+        try:
+            tc = build_test_case_template(
+                name=f"Draft {draft_idx}: {ex.method} {path_template}"[:120],
+                port=effective_port,
+                path_template=path_template,
+                resource_a_id=res_a,
+                resource_b_id=res_b,
+                negative_resource_id=res_neg,
+                generate_markers=True,
+                marker_json_path=marker_path,
+                resource_id_json_path=id_path,
+                method=method_typed,
+                auth_scheme=auth_scheme,
+                auth_header_name=auth_header,
+                auth_cookie_name=auth_cookie,
+                query_template=query_template,
+                request_body_template=body_template,
+                response_mode=response_mode,
+                expected_content_type_prefix=content_type,
+                schema_version=2,
+            )
+        except ValueError:
+            skipped += 1
+            continue
+
+        # Belt-and-suspenders verification: ensure no captured secret survived in the draft JSON.
+        draft_serialized = json.dumps(tc.model_dump(mode="json"))
+        if redactor.redact_text(draft_serialized) != draft_serialized:
+            skipped += 1
+            continue
+
+        drafts.append(
+            DraftCandidate(
+                draft_id=draft_id,
+                observed_origin=sanitize_untrusted_text(redactor.redact_text(observed_origin)),
+                observed_method=method_typed,
+                observed_path_template=path_template,
+                parameter_location=param_location,
+                detected_auth_scheme=auth_scheme,
+                test_case=tc,
+                notes=tuple(notes),
+            )
+        )
+
+    return CaptureDraftReport(
+        source_format=source_format,
+        source_digest=source_digest,
+        entries_inspected=len(exchanges),
+        skipped_count=skipped,
+        truncated=truncated,
+        drafts=tuple(drafts),
+        live_testing_enabled=False,
+    )
+
+
+def render_capture_draft_text(report: CaptureDraftReport) -> str:
+    lines = [
+        f"Capture Format       : {report.source_format}",
+        f"Source Digest        : {report.source_digest}",
+        f"Entries Inspected    : {report.entries_inspected}",
+        f"Draft Candidates     : {len(report.drafts)} (skipped={report.skipped_count})",
+        f"Live testing enabled : {report.live_testing_enabled}",
+    ]
+    for idx, d in enumerate(report.drafts, start=1):
+        lines.append(
+            f"  [{idx}] {d.draft_id} | {d.observed_method} {d.observed_path_template} "
+            f"| param={d.parameter_location} auth={d.detected_auth_scheme} "
+            f"origin={d.observed_origin}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_capture_draft_json(report: CaptureDraftReport) -> str:
+    return (
+        json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True, ensure_ascii=True)
+        + "\n"
+    )

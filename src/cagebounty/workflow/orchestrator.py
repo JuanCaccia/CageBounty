@@ -6,6 +6,7 @@ import contextlib
 import sqlite3
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from typing import Protocol
 from uuid import uuid4
 
 from cagebounty import __version__
@@ -13,17 +14,28 @@ from cagebounty.config.schema import AuthProfile, TestCase
 from cagebounty.evidence.hashing import create_evidence_record, sha256_bytes
 from cagebounty.evidence.models import RunRecord, RunState
 from cagebounty.evidence.store import EvidenceStore, EvidenceStoreError
+from cagebounty.policy.audit_log import (
+    AuditLog,
+    EmergencyStopController,
+    EmergencyStopError,
+)
 from cagebounty.policy.redaction import (
     MissingCredentialError,
     Redactor,
     load_runtime_credentials,
 )
-from cagebounty.policy.scope import PolicyViolation, ScopePolicy
+from cagebounty.policy.scope import AuthorizedRequest, PolicyViolation, RequestIntent
 from cagebounty.transport.interface import Transport
 from cagebounty.verification.idor import VERIFIER_VERSION, EvidenceItem, IdorVerifier
 from cagebounty.verification.verdicts import VerdictResult, VerdictStatus
 from cagebounty.workflow.models import RunExecutionResult
 from cagebounty.workflow.request_builder import build_request_intent, build_test_plan
+
+
+class ScopeAuthorizer(Protocol):
+    """Protocol implemented by both local ScopePolicy and Phase 8 LiveScopePolicy."""
+
+    def authorize(self, intent: RequestIntent) -> AuthorizedRequest: ...
 
 
 class IdorOrchestrator:
@@ -32,7 +44,8 @@ class IdorOrchestrator:
     Invariants:
     - Freezes the plan before execution and never invents additional requests.
     - Requires both identity_a_ref and identity_b_ref at runtime before any request.
-    - Authorizes every request through ScopePolicy immediately before Transport.send().
+    - Authorizes every request through ScopePolicy/LiveScopePolicy immediately before send().
+    - Checks EmergencyStopController before every control when configured.
     - Redacts all secrets strictly before EvidenceRecord creation, hashing, or persistence.
     - Discards truncated bodies (prevents partial-secret leakage across truncation boundary).
     - Atomically persists terminal RunRecord + VerdictResult even on unexpected failures.
@@ -42,20 +55,43 @@ class IdorOrchestrator:
     def __init__(
         self,
         *,
-        scope_policy: ScopePolicy,
+        scope_policy: ScopeAuthorizer,
         transport: Transport,
         verifier: IdorVerifier | None = None,
         evidence_store: EvidenceStore | None = None,
+        emergency_stop: EmergencyStopController | None = None,
+        audit_log: AuditLog | None = None,
+        session_id: str | None = None,
     ) -> None:
         self._scope_policy = scope_policy
         self._transport = transport
         self._verifier = IdorVerifier() if verifier is None else verifier
         self._evidence_store = evidence_store
+        self._emergency_stop = emergency_stop
+        self._audit_log = audit_log
+        self._session_id = session_id
 
     def _persist_final(self, run: RunRecord, verdict: VerdictResult) -> None:
         if self._evidence_store is None:
             return
         self._evidence_store.finalize_run(run, verdict)
+
+    def _record_audit(
+        self,
+        *,
+        run_id_str: str,
+        event: str,
+        outcome: str,
+        details: Mapping[str, object] | None = None,
+    ) -> None:
+        if self._audit_log is None:
+            return
+        self._audit_log.record(
+            event=event,
+            outcome=outcome,
+            session_id=self._session_id or run_id_str,
+            details=details,
+        )
 
     def execute(
         self,
@@ -136,6 +172,45 @@ class IdorOrchestrator:
         try:
             # Execute each planned control sequentially (1 request per control, zero retries).
             for control in test_plan.controls:
+                if self._emergency_stop is not None:
+                    try:
+                        self._emergency_stop.check_or_raise()
+                    except EmergencyStopError as exc:
+                        sanitized_stop = redactor.redact_text(str(exc))
+                        self._record_audit(
+                            run_id_str=str(run_id),
+                            event="emergency_stop",
+                            outcome="halted",
+                            details={
+                                "control": control.control_type.value,
+                                "reason": sanitized_stop,
+                            },
+                        )
+                        evidence_tuple = tuple(collected)
+                        verdict = VerdictResult(
+                            run_id=run_id,
+                            status=VerdictStatus.UNRESOLVED,
+                            rule_id="IDOR-UNRESOLVED-EMERGENCY-STOP",
+                            evidence_ids=tuple(item.record.id for item in evidence_tuple),
+                            reason_codes=("EMERGENCY_STOP_TRIGGERED",),
+                            verifier_version=VERIFIER_VERSION,
+                        )
+                        run = initial_run.model_copy(
+                            update={
+                                "state": RunState.FAILED,
+                                "finished_at": datetime.now(UTC),
+                                "final_verdict": VerdictStatus.UNRESOLVED,
+                                "failure_reason": sanitized_stop,
+                            }
+                        )
+                        self._persist_final(run, verdict)
+                        return RunExecutionResult(
+                            run=run,
+                            test_plan=test_plan,
+                            evidence_items=evidence_tuple,
+                            verdict=verdict,
+                        )
+
                 intent = build_request_intent(
                     control,
                     credentials,
@@ -144,9 +219,29 @@ class IdorOrchestrator:
                 )
                 try:
                     authorized = self._scope_policy.authorize(intent)
+                    self._record_audit(
+                        run_id_str=str(run_id),
+                        event="scope_authorize",
+                        outcome="allowed",
+                        details={
+                            "control": control.control_type.value,
+                            "method": authorized.method,
+                            "url": redactor.redact_text(authorized.url),
+                            "pinned_ip": authorized.pinned_ip,
+                        },
+                    )
                     response = self._transport.send(authorized)
                 except PolicyViolation as exc:
                     sanitized_reason = redactor.redact_text(str(exc))
+                    self._record_audit(
+                        run_id_str=str(run_id),
+                        event="scope_authorize",
+                        outcome="rejected",
+                        details={
+                            "control": control.control_type.value,
+                            "reason": sanitized_reason,
+                        },
+                    )
                     evidence_tuple = tuple(collected)
                     verdict = VerdictResult(
                         run_id=run_id,

@@ -2,18 +2,18 @@
 
 Evidence-first, local-first security research assistant focused on deterministic Broken Access Control / IDOR verification against a bundled local mock target.
 
-> Status: Phase 6 complete (local `127.0.0.1` deterministic core, constrained `httpx` transport, three-control orchestrator, SQLite/content-addressed evidence store, Markdown/JSON & responsible-disclosure reports, optional contained AI advisor, multi-run comparison, read-only scope import, **Phase 6 v2 contracts**: pluggable runtime-only `Bearer`/`Header`/`Cookie` auth, query templates, opt-in bounded JSON `POST` lookups, nested JSON array & `text_exact` verification, and sequential `run-suite` execution).
+> Status: Phases 0–8 complete (deterministic local core, Phase 6 v2 auth/query/POST/suite contracts, Phase 7 offline HAR/Burp capture drafter & isolated opt-in Ollama/OpenAI-compatible LLM advisors, and Phase 8 seven-point live-target gate per `SECURITY_AND_SCOPE.md` §8).
 
 - **Manual de uso detallado (con guía paso a paso contra VAmPI):** [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 - **Architecture Decision Records (ADRs):** [docs/adr/](docs/adr/)
 
 ## Safety & Integrity Guarantees
 
-- **Local-only boundary (`127.0.0.1` only):** No public internet targets, no hostnames (including `localhost`), no IPv6, and no DNS resolution until Phase 8 live-target gate (`SECURITY_AND_SCOPE.md` §8).
-- **Hard transport boundaries:** `ScopePolicy` authorizes every request pre-send (including exact canonical query templates and bounded opt-in JSON `POST` bodies); `HttpxTransport` disables proxies (`trust_env=False`), redirects (`follow_redirects=False`), server `Set-Cookie` replay, automatic decompression (`iter_raw`), and retries (`retries=0`), verifies the connected peer IP is literally `127.0.0.1:<authorized_port>`, and enforces strict timeouts (`total_timeout`) and bounded streaming reads.
-- **No secret persistence:** Credentials (`Bearer`, custom header, or single auth `Cookie`) are runtime-only, redaction occurs strictly before storage/hashing, truncated bodies are never written to disk, SHA-256 hashes cover redacted evidence, and SQLite/CLI/reports never contain secrets.
+- **Local-first by default (`127.0.0.1` only):** `cagebounty run` and `cagebounty run-suite` remain strictly bound to `http://127.0.0.1:<authorized_port>` (zero DNS, no hostnames, no `localhost`, no IPv6).
+- **Phase 8 seven-point live-target gate (`run-live`):** Requires a `schema_version: 3` live `TestCase` (`https://` exact hostname) **and** a human-attested `AuthorizedProgramPolicy` (`in_scope_origins`, deny-wins `out_of_scope_*`, per-program rate/request limits, researcher headers). Defaults to **zero-network dry-run**; execution requires `--execute --approve-plan <PLAN_SHA256>`. `LiveScopePolicy` + `LiveHttpxTransport` enforce pre-connect DNS resolution rejecting all non-public/metadata IPs (`127.0.0.0/8`, RFC1918, `169.254.169.254`, `100.64.0.0/10`, `::1`, IPv4-mapped IPv6), IP pinning with preserved `Host` & TLS SNI + strict cert verification, emergency stop (`--kill-switch-file` / `SIGINT`), and a SHA-256 hash-chained `audit.jsonl` (`audit-verify`).
+- **No secret persistence:** Credentials (`Bearer`, custom header, or single auth `Cookie`) are runtime-only, redaction occurs strictly before storage/hashing, truncated bodies are never written to disk, SHA-256 hashes cover redacted evidence, and SQLite/CLI/audit logs/reports never contain secrets.
 - **Honest integrity model:** Local SHA-256 hashes detect accidental corruption and inconsistent edits; they do not provide cryptographic tamper-resistance against a local attacker with write access to both artifacts and SQLite, nor do they prove remote server authenticity.
-- **Contained optional AI advisor:** Disabled by default (`--ai-advisor disabled`). When explicitly opted in (`--ai-advisor offline` or a custom `AiAdvisor` wrapped in `AiContainmentEngine`), the advisor receives only redacted, size-bounded data, cannot access sockets/credentials/SQLite or alter deterministic verdicts, and every proposed action passes deterministic `ScopePolicy` + explicit human approval checks.
+- **Contained optional AI advisor:** Disabled by default (`--ai-advisor disabled`). Supports `--ai-advisor offline`, local `--ai-advisor ollama` (`127.0.0.1`-only), and opt-in HTTPS `--ai-advisor openai-compat` behind `AiContainmentEngine` + `HumanApprovalGate`. `src/cagebounty/ai/` has zero network/OS/SQLite imports (enforced via AST tests).
 
 ## Safe Local Quickstart
 
@@ -23,10 +23,8 @@ uv sync
 # 1. Generate a local-only test case template with unique synthetic markers (no secrets)
 uv run cagebounty init --output /tmp/cagebounty-case.json --port 8765 --generate-markers
 
-# 1b. Or generate a schema v2 case (e.g. Cookie auth, query param, or opt-in POST JSON lookup)
-uv run cagebounty init --output /tmp/cagebounty-query.json --port 8765 \
-  --path-template "/api/v1/resource" --query-param "id={resource_id}" \
-  --auth-scheme cookie --auth-cookie-name session --generate-markers
+# 1b. Or draft redacted v2 TestCases + suite.json from an offline HAR or Burp XML capture
+uv run cagebounty draft-from-capture --file /path/to/capture.har --output-dir /tmp/drafts
 
 # 2. Supply two distinct synthetic runtime credentials via environment variables
 export CAGEBOUNTY_TOKEN_A="synth-token-alpha-0001"
@@ -47,15 +45,21 @@ uv run cagebounty inspect --run-id <RUN_ID>
 uv run cagebounty verify --run-id <RUN_ID>
 uv run cagebounty export --run-id <RUN_ID> --format markdown --output /tmp/report.md
 uv run cagebounty export --run-id <RUN_ID> --format json --output /tmp/report.json
-# Optional: export responsible-disclosure draft or opt-in offline AI commentary
+# Optional: responsible-disclosure draft or opt-in AI commentary (offline / ollama / openai-compat)
 uv run cagebounty export --run-id <RUN_ID> --format markdown --template disclosure --output /tmp/disclosure.md
 uv run cagebounty export --run-id <RUN_ID> --format markdown --ai-advisor offline --output /tmp/report-ai.md
 
 # 6. Compare two persisted runs (e.g., before vs after fix: CONFIRMED -> DISPROVEN)
 uv run cagebounty compare --run-a <RUN_A_ID> --run-b <RUN_B_ID> --format markdown
 
-# 7. Optional: import a manually supplied scope document as read-only reference (live testing remains disabled)
-uv run cagebounty import-scope --file /path/to/scope.md --output /tmp/scope-ref.json
+# 7. Authorized live-target workflow (Phase 8 seven-point gate: dry-run by default)
+uv run cagebounty init-program-policy --output /tmp/program-policy.json \
+  --program-name "Example Program" --program-url "https://security.example.com/bounty" \
+  --researcher-handle "your_handle" --in-scope-origin "https://api.example.com" \
+  --in-scope-path-prefix "/api/v1/"
+uv run cagebounty run-live --config /tmp/live-case-v3.json --program-policy /tmp/program-policy.json
+# Re-run with --execute --approve-plan <PLAN_DIGEST> only after reviewing the dry-run output
+uv run cagebounty audit-verify
 
 # 8. Purge local evidence (explicit target + --confirm required)
 uv run cagebounty purge --run-id <RUN_ID> --confirm

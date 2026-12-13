@@ -48,7 +48,7 @@ def test_unknown_fields_are_rejected_fail_closed() -> None:
 
 
 def test_unsupported_schema_version_rejected() -> None:
-    for unsupported in (0, 3, 99):
+    for unsupported in (0, 4, 99):
         payload = _valid_payload()
         payload["schema_version"] = unsupported
         with pytest.raises(ValueError):

@@ -69,7 +69,7 @@ class RequestIntent:
 
 @dataclass(frozen=True, slots=True)
 class AuthorizedRequest:
-    """Immutable request approved by ScopePolicy; only this type may reach Transport.
+    """Immutable request approved by ScopePolicy or LiveScopePolicy; only this may reach Transport.
 
     Headers and body are excluded from repr/str to prevent runtime credential leakage.
     """
@@ -84,6 +84,7 @@ class AuthorizedRequest:
     _policy_token: object = field(repr=False, compare=False)
     query: str = ""
     body: bytes | None = field(default=None, repr=False)
+    pinned_ip: str | None = None
 
     def __str__(self) -> str:
         header_names = tuple(name for name, _ in self.headers)
@@ -259,7 +260,11 @@ class ScopePolicy:
         *,
         authorized_mock_port: int,
     ) -> ScopePolicy:
-        """Bind policy to both validated TestCase and the runtime-authorized local port."""
+        """Bind local policy to a validated local TestCase and runtime-authorized local port."""
+        if test_case.target_mode != "local":
+            raise PolicyViolation(
+                "Local ScopePolicy refuses target_mode='live'; use LiveScopePolicy + run-live"
+            )
         if (
             isinstance(authorized_mock_port, bool)
             or not isinstance(authorized_mock_port, int)

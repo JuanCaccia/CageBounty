@@ -311,13 +311,49 @@ class FixtureContract(BaseModel):
         return cleaned
 
 
+_LIVE_ORIGIN_RE = re.compile(
+    r"^https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)"
+    r"(?::([1-9][0-9]{0,4}))?$"
+)
+_FORBIDDEN_LIVE_TLDS = (".local", ".localhost", ".internal", ".home.arpa", ".localdomain")
+TargetMode = Literal["local", "live"]
+
+
+def validate_live_origin(origin: str) -> tuple[str, int]:
+    """Validate a strict HTTPS public hostname origin (no wildcards, IPs, localhost, or HTTP)."""
+    if not isinstance(origin, str) or not origin.isascii() or origin != origin.lower():
+        raise ValueError(
+            "Live origin must be lowercase ASCII 'https://<hostname>[:<port>]' "
+            "(no wildcards, IP literals, userinfo, paths, or plain http)"
+        )
+    match = _LIVE_ORIGIN_RE.fullmatch(origin)
+    if match is None:
+        raise ValueError(
+            "Live origin must be strictly 'https://<public-hostname>[:<port>]' "
+            "(no wildcards, localhost, IP literals, userinfo, paths, or plain http)"
+        )
+    hostname = match.group(1)
+    if len(hostname) > 253:
+        raise ValueError("Live hostname exceeds maximum DNS length (253)")
+    # Reject numeric IPv4 literals disguised as dotted labels (e.g. 127.0.0.1 or 1.2.3.4)
+    if all(label.isdigit() for label in hostname.split(".")):
+        raise ValueError("Live origin must use a DNS hostname, never a raw IP literal")
+    if hostname == "localhost" or any(hostname.endswith(tld) for tld in _FORBIDDEN_LIVE_TLDS):
+        raise ValueError(f"Forbidden local/internal hostname in live origin: {hostname!r}")
+    port = int(match.group(2)) if match.group(2) is not None else 443
+    if port < 1 or port > 65535:
+        raise ValueError("Live origin port must be between 1 and 65535")
+    return hostname, port
+
+
 class TestCase(BaseModel):
-    """Validated, immutable local IDOR test case (schema_version 1 or 2)."""
+    """Validated, immutable IDOR test case (v1/v2 local-only; v3 opt-in live HTTPS)."""
 
     __test__: ClassVar[bool] = False
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    schema_version: Literal[1, 2]
+    schema_version: Literal[1, 2, 3]
+    target_mode: TargetMode = "local"
     id: UUID = Field(default_factory=uuid4)
     name: str = Field(min_length=1, max_length=120)
     target_origin: str
@@ -340,8 +376,11 @@ class TestCase(BaseModel):
 
     @property
     def target_port(self) -> int:
+        if self.target_mode == "live":
+            _, port = validate_live_origin(self.target_origin)
+            return port
         match = _ORIGIN_RE.fullmatch(self.target_origin)
-        if match is None:  # pragma: no cover - guarded by field validator
+        if match is None:  # pragma: no cover - guarded by validator
             raise ValueError("Invalid target_origin")
         return int(match.group(1))
 
@@ -358,15 +397,15 @@ class TestCase(BaseModel):
     @field_validator("target_origin")
     @classmethod
     def _check_target_origin(cls, value: str) -> str:
-        match = _ORIGIN_RE.fullmatch(value)
-        if match is None:
-            raise ValueError(
-                "Local target_origin must be strictly 'http://127.0.0.1:<port>' "
-                "(no hostnames, localhost, IPv6, userinfo, paths, or https)"
-            )
-        port = int(match.group(1))
-        if port < 1 or port > 65535:
-            raise ValueError("target_origin port must be between 1 and 65535")
+        if _ORIGIN_RE.fullmatch(value) is not None:
+            match = _ORIGIN_RE.fullmatch(value)
+            assert match is not None
+            port = int(match.group(1))
+            if port < 1 or port > 65535:
+                raise ValueError("target_origin port must be between 1 and 65535")
+            return value
+        # Live HTTPS origins are validated further against schema_version==3 & target_mode=='live'
+        validate_live_origin(value)
         return value
 
     @field_validator("allowed_paths")
@@ -454,6 +493,23 @@ class TestCase(BaseModel):
             raise ValueError("TestCase allowed_methods must declare a single deterministic method")
         method = self.allowed_methods[0]
 
+        if self.schema_version in (1, 2):
+            if self.target_mode != "local":
+                raise ValueError("target_mode='live' requires schema_version=3")
+            if _ORIGIN_RE.fullmatch(self.target_origin) is None:
+                raise ValueError(
+                    "Local target_origin must be strictly 'http://127.0.0.1:<port>' "
+                    "(no hostnames, localhost, IPv6, userinfo, paths, or https)"
+                )
+        else:
+            # schema_version == 3
+            if self.target_mode == "live":
+                validate_live_origin(self.target_origin)
+            elif _ORIGIN_RE.fullmatch(self.target_origin) is None:
+                raise ValueError(
+                    "target_mode='local' requires strictly 'http://127.0.0.1:<port>'"
+                )
+
         if self.schema_version == 1:
             if method != "GET":
                 raise ValueError("schema_version=1 only permits HTTP GET")
@@ -477,7 +533,7 @@ class TestCase(BaseModel):
                 raise ValueError("Integer JSON array indices require schema_version=2")
             return self
 
-        # schema_version == 2 invariants
+        # schema_version in (2, 3) invariants
         if method == "POST":
             if not self.allow_request_body or self.request_body_template is None:
                 raise ValueError(

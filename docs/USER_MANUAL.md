@@ -76,10 +76,14 @@ Todos los subcomandos tienen ayuda interactiva (`uv run cagebounty <comando> --h
 | `validate` | Valida un `TestCase` JSON (v1 o v2) contra el esquema estricto (`extra="forbid"`) e imprime su `Config digest` SHA-256. |
 | `run` | Ejecuta el flujo de tres controles y persiste la evidencia redactada. Exige `--mock-mode {secure,vulnerable}` (mock integrado) **o** `--authorized-port <PORT>` (target local en `127.0.0.1:<PORT>`). |
 | `run-suite` | Ejecuta secuencialmente (cero concurrencia) un manifiesto JSON de múltiples `TestCase` locales (`--suite <PATH>`, `--mock-mode` o `--authorized-port`, `--format {text,json,markdown}`, `--output <PATH>`, `--force`). |
+| `draft-from-capture` | Importa offline un archivo `.har` o Burp XML (`--file <PATH>`) redactando secretos al vuelo y genera borradores `TestCase` v2 + `suite.json` (`--output-dir <DIR>`). Nunca habilita testing en vivo. |
+| `init-program-policy` | Genera un `AuthorizedProgramPolicy` JSON estricto (Fase 8: orígenes `https://` exactos, prefijos, exclusiones *deny-wins*, límites de tasa y atestación humana). |
+| `run-live` | Ejecutor en vivo tras el gate de 7 puntos (`SECURITY_AND_SCOPE.md` §8). Por defecto hace **dry-run sin red**; exige `--execute --approve-plan <PLAN_DIGEST>`, soporta `--kill-switch-file`, fija IP anti-DNS-rebinding + TLS SNI y registra cada evento en `audit.jsonl`. |
+| `audit-verify` | Verifica la cadena de hashes SHA-256 del log auditable append-only (`audit.jsonl`). |
 | `runs` | Lista todas las corridas locales registradas (más recientes primero). |
 | `inspect` | Verifica integridad y muestra los metadatos, headers redactados y digests de una corrida (`--run-id <UUID>`). |
 | `verify` | Verifica SHA-256 de configuración, registros, artefactos en disco y re-evaluación determinista del veredicto (`--run-id <UUID>`). |
-| `export` | Exporta un reporte sanitizado sin secretos: `--run-id <UUID>`, `--format {markdown,json}`, `--template {standard,disclosure}`, `--ai-advisor {disabled,offline}`, `--output <PATH>`, `--force`. |
+| `export` | Exporta un reporte sanitizado sin secretos: `--run-id <UUID>`, `--format {markdown,json}`, `--template {standard,disclosure}`, `--ai-advisor {disabled,offline,ollama,openai-compat}` (`--ai-model`, `--ai-endpoint`, `--ai-api-key-env`), `--output <PATH>`, `--force`. |
 | `compare` | Compara dos corridas tras verificar integridad de ambas: `--run-a <UUID>`, `--run-b <UUID>`, `--format {text,json,markdown}`, `--output <PATH>`, `--force`. |
 | `import-scope` | Importa un documento manual de scope (JSON o Markdown/texto) como **referencia de solo lectura** (`live_testing_enabled: False` siempre). Nunca modifica `ScopePolicy`. |
 | `purge` | Elimina una corrida (`--run-id <UUID>`) o toda la evidencia (`--all`). Exige `--confirm`, limpia artefactos no referenciados y ejecuta `VACUUM`. |

@@ -48,6 +48,12 @@ from cagebounty.llm_clients.http_clients import (
     build_ollama_advisor,
     build_openai_compat_advisor,
 )
+from cagebounty.policy.audit_log import AuditLogError, verify_audit_log
+from cagebounty.policy.live_scope import (
+    build_program_policy_template,
+    compute_program_policy_digest,
+    load_program_policy,
+)
 from cagebounty.policy.program_scope import (
     ProgramScopeError,
     import_program_scope_document,
@@ -74,6 +80,11 @@ from cagebounty.reporting.markdown import render_markdown_report
 from cagebounty.transport.httpx_transport import HttpxTransport
 from cagebounty.transport.interface import TransportLimits
 from cagebounty.verification.verdicts import VerdictStatus
+from cagebounty.workflow.live_runner import (
+    execute_live_session,
+    exit_code_for_live_outcome,
+    render_dry_run_plan,
+)
 from cagebounty.workflow.models import RunExecutionResult
 from cagebounty.workflow.orchestrator import IdorOrchestrator
 from cagebounty.workflow.request_builder import build_test_plan
@@ -452,6 +463,92 @@ def build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Overwrite existing files in --output-dir or --output.",
+    )
+
+    p_init_policy = sub.add_parser(
+        "init-program-policy",
+        help="Generate a strictly validated AuthorizedProgramPolicy JSON manifest (Phase 8).",
+    )
+    p_init_policy.add_argument("--output", type=Path, required=True, help="Output JSON path.")
+    p_init_policy.add_argument("--program-name", required=True, help="Bug-bounty program name.")
+    p_init_policy.add_argument(
+        "--program-url", required=True, help="Program policy HTTPS URL (https://...)."
+    )
+    p_init_policy.add_argument(
+        "--researcher-handle", required=True, help="Researcher identifier/handle."
+    )
+    p_init_policy.add_argument(
+        "--in-scope-origin",
+        action="append",
+        required=True,
+        help="Repeatable exact in-scope HTTPS origin (e.g. https://api.example.com).",
+    )
+    p_init_policy.add_argument(
+        "--in-scope-path-prefix",
+        action="append",
+        default=None,
+        help="Repeatable allowed path prefix (default: /api/).",
+    )
+    p_init_policy.add_argument(
+        "--out-of-scope-host",
+        action="append",
+        default=None,
+        help="Repeatable deny-wins out-of-scope host or .suffix.",
+    )
+    p_init_policy.add_argument(
+        "--out-of-scope-path-prefix",
+        action="append",
+        default=None,
+        help="Repeatable deny-wins out-of-scope path prefix.",
+    )
+    p_init_policy.add_argument(
+        "--max-requests-per-minute",
+        type=int,
+        default=10,
+        help="Conservative rate limit in requests per minute (1..60, default: 10).",
+    )
+    p_init_policy.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite --output if it already exists.",
+    )
+
+    p_run_live = sub.add_parser(
+        "run-live",
+        help=(
+            "Phase 8 live-target runner behind the 7-point gate (defaults to zero-network dry-run; "
+            "requires --execute --approve-plan <DIGEST> to send traffic)."
+        ),
+    )
+    p_run_live.add_argument(
+        "--config", type=Path, required=True, help="Schema v3 live TestCase JSON path."
+    )
+    p_run_live.add_argument(
+        "--program-policy",
+        type=Path,
+        required=True,
+        help="Human-authored AuthorizedProgramPolicy JSON path.",
+    )
+    p_run_live.add_argument(
+        "--execute",
+        action="store_true",
+        help="Execute the live plan after matching --approve-plan (default: dry-run only).",
+    )
+    p_run_live.add_argument(
+        "--approve-plan",
+        default=None,
+        help="Exact SHA-256 plan_approval_digest printed by dry-run.",
+    )
+    p_run_live.add_argument(
+        "--kill-switch-file",
+        type=Path,
+        default=None,
+        help="Optional emergency-stop file path; if present, halts immediately.",
+    )
+
+    sub.add_parser(
+        "audit-verify",
+        help="Verify the SHA-256 hash-chain integrity of the append-only live audit log.",
     )
 
     p_compare = sub.add_parser(
@@ -1010,9 +1107,16 @@ def _cmd_export(
                         ai_api_key_env=ai_api_key_env,
                     )
                     tc = render_bundle.test_case
-                    advisory_policy = ScopePolicy.from_test_case(
-                        tc, authorized_mock_port=tc.target_port
-                    )
+                    if tc.target_mode == "live":
+                        # Offline export never grants live scope authority to AI hypotheses.
+                        advisory_policy = ScopePolicy(
+                            authorized_port=1,
+                            allowed_paths=("/__live_ai_prohibited__",),
+                        )
+                    else:
+                        advisory_policy = ScopePolicy.from_test_case(
+                            tc, authorized_mock_port=tc.target_port
+                        )
                     engine = AiContainmentEngine(
                         advisor=advisor_impl,
                         scope_policy=advisory_policy,
@@ -1297,6 +1401,90 @@ def _cmd_purge(
         return 2
 
 
+def _cmd_init_program_policy(args: argparse.Namespace) -> int:
+    try:
+        policy = build_program_policy_template(
+            program_name=args.program_name,
+            program_url=args.program_url,
+            researcher_handle=args.researcher_handle,
+            in_scope_origins=args.in_scope_origin,
+            in_scope_path_prefixes=args.in_scope_path_prefix or ("/api/",),
+            out_of_scope_hosts=args.out_of_scope_host or (),
+            out_of_scope_path_prefixes=args.out_of_scope_path_prefix or (),
+            max_requests_per_minute=args.max_requests_per_minute,
+        )
+    except ValueError as exc:
+        print(
+            f"Error: invalid program policy parameters: {sanitize_untrusted_text(exc)}",
+            file=sys.stderr,
+        )
+        return 2
+
+    serialized = json.dumps(policy.model_dump(mode="json"), indent=2) + "\n"
+    try:
+        _atomic_write_text(args.output, serialized, force=args.force, mode=0o600)
+    except OSError as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    digest = compute_program_policy_digest(policy)
+    print(
+        f"Initialized AuthorizedProgramPolicy for '{sanitize_untrusted_text(policy.program_name)}' "
+        f"at {sanitize_untrusted_text(args.output)}"
+    )
+    print(f"Policy digest : {digest}")
+    return 0
+
+
+def _cmd_run_live(
+    *,
+    config_path: Path,
+    program_policy_path: Path,
+    execute: bool,
+    approve_plan: str | None,
+    kill_switch_file: Path | None,
+    data_dir: Path,
+) -> int:
+    try:
+        test_case = load_test_case(config_path)
+        program_policy = load_program_policy(program_policy_path)
+    except (ConfigError, PolicyViolation) as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    try:
+        outcome = execute_live_session(
+            test_case=test_case,
+            program_policy=program_policy,
+            data_dir=data_dir,
+            execute=execute,
+            approved_plan_digest=approve_plan,
+            kill_switch_file=kill_switch_file,
+        )
+    except (PolicyViolation, AuditLogError, EvidenceStoreError, sqlite3.Error, OSError) as exc:
+        print(f"Policy/Live error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    if not outcome.executed or outcome.execution_result is None:
+        print(render_dry_run_plan(outcome.dry_run_plan), end="")
+        print(f"Audit Log       : {outcome.audit_log_path}")
+        return 0
+
+    _print_run_summary(outcome.execution_result, data_dir=data_dir)
+    print(f"Audit Log     : {outcome.audit_log_path}")
+    return exit_code_for_live_outcome(outcome)
+
+
+def _cmd_audit_verify(*, data_dir: Path) -> int:
+    audit_path = data_dir / "audit.jsonl"
+    result = verify_audit_log(audit_path)
+    print(f"Audit Log     : {audit_path}")
+    print(f"Entries       : {result.entry_count}")
+    print(f"Last Digest   : {result.last_digest}")
+    print(f"Integrity     : {'VALID' if result.valid else 'CORRUPT'} ({result.reason})")
+    return 0 if result.valid else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning an integer exit code."""
     parser = build_parser()
@@ -1305,6 +1493,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "init":
         return _cmd_init(args)
+    if args.command == "init-program-policy":
+        return _cmd_init_program_policy(args)
     if args.command == "validate":
         return _cmd_validate(config_path=args.config)
     if args.command == "run":
@@ -1314,6 +1504,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             mock_mode=args.mock_mode,
             data_dir=data_dir,
         )
+    if args.command == "run-live":
+        return _cmd_run_live(
+            config_path=args.config,
+            program_policy_path=args.program_policy,
+            execute=args.execute,
+            approve_plan=args.approve_plan,
+            kill_switch_file=args.kill_switch_file,
+            data_dir=data_dir,
+        )
+    if args.command == "audit-verify":
+        return _cmd_audit_verify(data_dir=data_dir)
     if args.command == "run-suite":
         return _cmd_run_suite(
             suite_path=args.suite,

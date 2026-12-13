@@ -9,8 +9,8 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from cagebounty import __version__
-from cagebounty.config.schema import TestCase
-from cagebounty.evidence.hashing import create_evidence_record
+from cagebounty.config.schema import AuthProfile, TestCase
+from cagebounty.evidence.hashing import create_evidence_record, sha256_bytes
 from cagebounty.evidence.models import RunRecord, RunState
 from cagebounty.evidence.store import EvidenceStore, EvidenceStoreError
 from cagebounty.policy.redaction import (
@@ -80,12 +80,18 @@ class IdorOrchestrator:
             self._evidence_store.save_test_case(test_case)
             self._evidence_store.create_run(initial_run)
 
-        # Preflight 1: resolve both runtime identities (FR-03, ADR-0003).
+        # Preflight 1: resolve both runtime identities (FR-03, ADR-0003, ADR-0009).
+        auth_profile = (
+            test_case.auth_profile
+            if isinstance(test_case.auth_profile, AuthProfile)
+            else AuthProfile.model_validate(test_case.auth_profile)
+        )
         try:
             credentials = load_runtime_credentials(
                 test_case.identity_a_ref,
                 test_case.identity_b_ref,
                 env=env,
+                auth_scheme=auth_profile.scheme,
             )
         except MissingCredentialError as exc:
             verdict = VerdictResult(
@@ -117,14 +123,25 @@ class IdorOrchestrator:
                 initial_run.model_copy(update={"state": RunState.RUNNING})
             )
 
-        redactor = Redactor(credentials.all_secrets)
+        extra_sensitive_headers = (
+            (auth_profile.header_name,) if auth_profile.header_name is not None else ()
+        )
+        redactor = Redactor(
+            credentials.all_secrets,
+            extra_sensitive_headers=extra_sensitive_headers,
+        )
         collected: list[EvidenceItem] = []
         max_body_bytes = test_case.fixture_contract.max_response_bytes
 
         try:
             # Execute each planned control sequentially (1 request per control, zero retries).
             for control in test_plan.controls:
-                intent = build_request_intent(control, credentials)
+                intent = build_request_intent(
+                    control,
+                    credentials,
+                    auth_profile=auth_profile,
+                    accept=test_case.fixture_contract.expected_content_type_prefix,
+                )
                 try:
                     authorized = self._scope_policy.authorize(intent)
                     response = self._transport.send(authorized)
@@ -158,6 +175,11 @@ class IdorOrchestrator:
                 # Strictly redact BEFORE evidence construction, hashing, or storage (ADR-0004).
                 request_url_redacted = redactor.redact_text(authorized.url)
                 request_headers_redacted = redactor.redact_request_headers(authorized.headers)
+                request_body_digest = (
+                    None
+                    if authorized.body is None
+                    else sha256_bytes(redactor.redact_bytes(authorized.body))
+                )
                 response_headers_redacted = redactor.redact_response_headers(response.headers)
                 redacted_body = (
                     None if response.body is None else redactor.redact_bytes(response.body)
@@ -186,6 +208,7 @@ class IdorOrchestrator:
                     request_method=authorized.method,
                     request_url_redacted=request_url_redacted,
                     request_headers_redacted=request_headers_redacted,
+                    request_body_digest=request_body_digest,
                     response_status=response.status_code,
                     response_headers_redacted=response_headers_redacted,
                     response_body_location=body_location,

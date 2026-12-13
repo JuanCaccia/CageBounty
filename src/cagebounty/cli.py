@@ -18,8 +18,17 @@ from cagebounty import __version__
 from cagebounty.ai.containment import AiContainmentEngine
 from cagebounty.ai.interface import SafeAdvisoryReport
 from cagebounty.ai.local_advisor import OfflineDeterministicAdvisor
-from cagebounty.config.authoring import build_test_case_template
-from cagebounty.config.loader import ConfigError, compute_config_digest, load_test_case
+from cagebounty.config.authoring import (
+    build_test_case_template,
+    parse_body_template_json,
+    parse_query_params,
+)
+from cagebounty.config.loader import (
+    ConfigError,
+    compute_config_digest,
+    load_test_case,
+    load_test_suite,
+)
 from cagebounty.evidence.hashing import INTEGRITY_LIMITATION_NOTE
 from cagebounty.evidence.models import RunState
 from cagebounty.evidence.store import (
@@ -57,6 +66,12 @@ from cagebounty.verification.verdicts import VerdictStatus
 from cagebounty.workflow.models import RunExecutionResult
 from cagebounty.workflow.orchestrator import IdorOrchestrator
 from cagebounty.workflow.request_builder import build_test_plan
+from cagebounty.workflow.suite import (
+    render_suite_json,
+    render_suite_markdown,
+    render_suite_text,
+    run_local_suite,
+)
 
 
 def resolve_data_dir(override: Path | None = None) -> Path:
@@ -210,6 +225,53 @@ def build_parser() -> argparse.ArgumentParser:
         help="Dot-separated JSON field path for resource ID check, or 'none' to disable.",
     )
     p_init.add_argument(
+        "--method",
+        choices=("GET", "POST"),
+        default="GET",
+        help="HTTP method for the test case (default: GET; POST requires --body-template).",
+    )
+    p_init.add_argument(
+        "--auth-scheme",
+        choices=("bearer", "header", "cookie"),
+        default="bearer",
+        help="Runtime-only auth scheme (default: bearer).",
+    )
+    p_init.add_argument(
+        "--auth-header-name",
+        default=None,
+        help="Custom header name when --auth-scheme header is used (e.g. X-API-Key).",
+    )
+    p_init.add_argument(
+        "--auth-cookie-name",
+        default=None,
+        help="Cookie name when --auth-scheme cookie is used (e.g. session).",
+    )
+    p_init.add_argument(
+        "--query-param",
+        action="append",
+        default=None,
+        help="Repeatable query parameter 'key=value' (value may be '{resource_id}').",
+    )
+    p_init.add_argument(
+        "--body-template",
+        default=None,
+        help=(
+            "JSON object body template for opt-in POST lookup tests "
+            "(must contain '{resource_id}')."
+        ),
+    )
+    p_init.add_argument(
+        "--response-mode",
+        choices=("json_path", "text_exact"),
+        default="json_path",
+        help="Deterministic response verification mode (default: json_path).",
+    )
+    p_init.add_argument(
+        "--expected-content-type",
+        default="application/json",
+        help="Expected response MIME media type prefix (default: application/json).",
+    )
+    p_init.add_argument(
         "--force",
         action="store_true",
         help="Overwrite the output file if it already exists.",
@@ -238,6 +300,42 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("secure", "vulnerable"),
         default=None,
         help="Run against a bundled local 127.0.0.1 mock target in secure or vulnerable mode.",
+    )
+
+    p_suite = sub.add_parser(
+        "run-suite",
+        help="Sequentially execute a local manifest of TestCase JSON files (zero concurrency).",
+    )
+    p_suite.add_argument("--suite", type=Path, required=True, help="Suite manifest JSON path.")
+    suite_mode = p_suite.add_mutually_exclusive_group(required=False)
+    suite_mode.add_argument(
+        "--authorized-port",
+        type=int,
+        default=None,
+        help="Explicitly authorize a running local 127.0.0.1 target port for all cases.",
+    )
+    suite_mode.add_argument(
+        "--mock-mode",
+        choices=("secure", "vulnerable"),
+        default=None,
+        help="Run each case sequentially against the bundled local 127.0.0.1 mock.",
+    )
+    p_suite.add_argument(
+        "--format",
+        choices=("text", "json", "markdown"),
+        default="text",
+        help="Suite summary output format (default: text).",
+    )
+    p_suite.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output file path (prints to stdout when omitted).",
+    )
+    p_suite.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite --output if it already exists.",
     )
 
     sub.add_parser("runs", help="List recorded local test runs.")
@@ -353,6 +451,14 @@ def _cmd_init(args: argparse.Namespace) -> int:
     raw_id_path = str(args.resource_id_json_path)
     id_path: str | None = None if raw_id_path.strip().lower() == "none" else raw_id_path
     try:
+        query_template = (
+            parse_query_params(args.query_param) if args.query_param else None
+        )
+        body_template = (
+            parse_body_template_json(args.body_template)
+            if args.body_template is not None
+            else None
+        )
         template = build_test_case_template(
             name=args.name,
             port=args.port,
@@ -367,6 +473,14 @@ def _cmd_init(args: argparse.Namespace) -> int:
             generate_markers=args.generate_markers,
             marker_json_path=args.marker_json_path,
             resource_id_json_path=id_path,
+            method=args.method,
+            auth_scheme=args.auth_scheme,
+            auth_header_name=args.auth_header_name,
+            auth_cookie_name=args.auth_cookie_name,
+            query_template=query_template,
+            request_body_template=body_template,
+            response_mode=args.response_mode,
+            expected_content_type_prefix=args.expected_content_type,
         )
     except ValueError as exc:
         safe_err = Redactor().redact_and_sanitize(str(exc))
@@ -381,8 +495,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
         return 2
 
     print(
-        f"Initialized local test case at {sanitize_untrusted_text(args.output)} "
-        f"targeting {template.target_origin}"
+        f"Initialized local test case (schema v{template.schema_version}) at "
+        f"{sanitize_untrusted_text(args.output)} targeting {template.target_origin}"
     )
     return 0
 
@@ -451,6 +565,7 @@ def _cmd_run(
             creds = load_runtime_credentials(
                 test_case.identity_a_ref,
                 test_case.identity_b_ref,
+                auth_scheme=test_case.auth_profile.scheme,
             )
         except MissingCredentialError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -468,6 +583,9 @@ def _cmd_run(
                 marker_a=test_case.marker_a,
                 marker_b=test_case.marker_b,
                 port=test_case.target_port,
+                auth_scheme=test_case.auth_profile.scheme,
+                auth_header_name=test_case.auth_profile.header_name,
+                auth_cookie_name=test_case.auth_profile.cookie_name,
             )
             with (
                 EvidenceStore(data_dir) as store,
@@ -520,6 +638,78 @@ def _cmd_run(
     if result.run.state is RunState.INCOMPLETE:
         return 1
     return 0
+
+
+def _cmd_run_suite(
+    suite_path: Path,
+    *,
+    authorized_port: int | None,
+    mock_mode: str | None,
+    fmt: str,
+    output: Path | None,
+    force: bool,
+    data_dir: Path,
+) -> int:
+    if authorized_port is None and mock_mode is None:
+        print(
+            "Error: explicit local target authorization is required. "
+            "Pass --authorized-port <PORT> or --mock-mode {secure,vulnerable}.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if output is not None:
+        if output.is_symlink():
+            print(f"Error: refusing to write suite summary to symlink: {output}", file=sys.stderr)
+            return 2
+        if output.exists() and not force:
+            print(
+                f"Error: {output} already exists. Pass --force to overwrite.",
+                file=sys.stderr,
+            )
+            return 2
+
+    try:
+        manifest, cases = load_test_suite(suite_path)
+    except ConfigError as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    resolved_mock = (
+        None
+        if mock_mode is None
+        else (MockMode.SECURE if mock_mode == "secure" else MockMode.VULNERABLE_IDOR)
+    )
+    try:
+        suite_result = run_local_suite(
+            suite_name=manifest.name,
+            cases=cases,
+            data_dir=data_dir,
+            authorized_port=authorized_port,
+            mock_mode=resolved_mock,
+        )
+    except (EvidenceStoreError, sqlite3.Error, OSError, ValueError) as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    if fmt == "json":
+        rendered = render_suite_json(suite_result)
+    elif fmt == "markdown":
+        rendered = render_suite_markdown(suite_result)
+    else:
+        rendered = render_suite_text(suite_result)
+
+    if output is not None:
+        try:
+            _atomic_write_text(output, rendered, force=force, mode=0o600)
+        except OSError as exc:
+            print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+            return 2
+        print(f"Exported {fmt} suite summary to {sanitize_untrusted_text(output)}")
+    else:
+        print(rendered, end="")
+
+    return suite_result.exit_code
 
 
 def _cmd_runs(*, data_dir: Path) -> int:
@@ -942,6 +1132,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             config_path=args.config,
             authorized_port=args.authorized_port,
             mock_mode=args.mock_mode,
+            data_dir=data_dir,
+        )
+    if args.command == "run-suite":
+        return _cmd_run_suite(
+            suite_path=args.suite,
+            authorized_port=args.authorized_port,
+            mock_mode=args.mock_mode,
+            fmt=args.format,
+            output=args.output,
+            force=args.force,
             data_dir=data_dir,
         )
     if args.command == "runs":

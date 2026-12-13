@@ -2,16 +2,16 @@
 
 Evidence-first, local-first security research assistant focused on deterministic Broken Access Control / IDOR verification against a bundled local mock target.
 
-> Status: Phase 5 complete (all roadmap phases 0–5 implemented: deterministic core, local `127.0.0.1` mock fixture, constrained `httpx` transport, three-control orchestrator, SQLite/content-addressed evidence store, Markdown/JSON & responsible-disclosure reports, optional contained AI advisor, multi-run comparison, enhanced test-case authoring, and read-only manual scope import).
+> Status: Phase 6 complete (local `127.0.0.1` deterministic core, constrained `httpx` transport, three-control orchestrator, SQLite/content-addressed evidence store, Markdown/JSON & responsible-disclosure reports, optional contained AI advisor, multi-run comparison, read-only scope import, **Phase 6 v2 contracts**: pluggable runtime-only `Bearer`/`Header`/`Cookie` auth, query templates, opt-in bounded JSON `POST` lookups, nested JSON array & `text_exact` verification, and sequential `run-suite` execution).
 
 - **Manual de uso detallado (con guía paso a paso contra VAmPI):** [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 - **Architecture Decision Records (ADRs):** [docs/adr/](docs/adr/)
 
 ## Safety & Integrity Guarantees
 
-- **Local-only MVP (`127.0.0.1` only):** No public internet targets, no hostnames (including `localhost`), no IPv6, and no DNS resolution in MVP.
-- **Hard transport boundaries:** `ScopePolicy` authorizes every request pre-send; `HttpxTransport` disables proxies (`trust_env=False`), redirects (`follow_redirects=False`), cookies, automatic decompression (`iter_raw`), and retries (`retries=0`), verifies the connected peer IP is literally `127.0.0.1:<authorized_port>`, and enforces strict timeouts (`total_timeout`) and bounded streaming reads.
-- **No secret persistence:** Credentials are runtime-only, redaction occurs strictly before storage/hashing, truncated bodies are never written to disk, SHA-256 hashes cover redacted evidence, and SQLite/CLI/reports never contain secrets.
+- **Local-only boundary (`127.0.0.1` only):** No public internet targets, no hostnames (including `localhost`), no IPv6, and no DNS resolution until Phase 8 live-target gate (`SECURITY_AND_SCOPE.md` §8).
+- **Hard transport boundaries:** `ScopePolicy` authorizes every request pre-send (including exact canonical query templates and bounded opt-in JSON `POST` bodies); `HttpxTransport` disables proxies (`trust_env=False`), redirects (`follow_redirects=False`), server `Set-Cookie` replay, automatic decompression (`iter_raw`), and retries (`retries=0`), verifies the connected peer IP is literally `127.0.0.1:<authorized_port>`, and enforces strict timeouts (`total_timeout`) and bounded streaming reads.
+- **No secret persistence:** Credentials (`Bearer`, custom header, or single auth `Cookie`) are runtime-only, redaction occurs strictly before storage/hashing, truncated bodies are never written to disk, SHA-256 hashes cover redacted evidence, and SQLite/CLI/reports never contain secrets.
 - **Honest integrity model:** Local SHA-256 hashes detect accidental corruption and inconsistent edits; they do not provide cryptographic tamper-resistance against a local attacker with write access to both artifacts and SQLite, nor do they prove remote server authenticity.
 - **Contained optional AI advisor:** Disabled by default (`--ai-advisor disabled`). When explicitly opted in (`--ai-advisor offline` or a custom `AiAdvisor` wrapped in `AiContainmentEngine`), the advisor receives only redacted, size-bounded data, cannot access sockets/credentials/SQLite or alter deterministic verdicts, and every proposed action passes deterministic `ScopePolicy` + explicit human approval checks.
 
@@ -23,6 +23,11 @@ uv sync
 # 1. Generate a local-only test case template with unique synthetic markers (no secrets)
 uv run cagebounty init --output /tmp/cagebounty-case.json --port 8765 --generate-markers
 
+# 1b. Or generate a schema v2 case (e.g. Cookie auth, query param, or opt-in POST JSON lookup)
+uv run cagebounty init --output /tmp/cagebounty-query.json --port 8765 \
+  --path-template "/api/v1/resource" --query-param "id={resource_id}" \
+  --auth-scheme cookie --auth-cookie-name session --generate-markers
+
 # 2. Supply two distinct synthetic runtime credentials via environment variables
 export CAGEBOUNTY_TOKEN_A="synth-token-alpha-0001"
 export CAGEBOUNTY_TOKEN_B="synth-token-bravo-0002"
@@ -32,6 +37,9 @@ uv run cagebounty run --config /tmp/cagebounty-case.json --mock-mode secure
 
 # 4. Run against the intentionally vulnerable local mock (vulnerable -> CONFIRMED)
 uv run cagebounty run --config /tmp/cagebounty-case.json --mock-mode vulnerable
+
+# 4b. Or run a sequential multi-case suite manifest
+uv run cagebounty run-suite --suite /tmp/suite.json --mock-mode vulnerable --format markdown
 
 # 5. List, inspect, verify integrity, export reports, and purge local evidence
 uv run cagebounty runs

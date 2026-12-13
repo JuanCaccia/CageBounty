@@ -48,10 +48,11 @@ def test_unknown_fields_are_rejected_fail_closed() -> None:
 
 
 def test_unsupported_schema_version_rejected() -> None:
-    payload = _valid_payload()
-    payload["schema_version"] = 2
-    with pytest.raises(ValueError):
-        TestCase.model_validate(payload)
+    for unsupported in (0, 3, 99):
+        payload = _valid_payload()
+        payload["schema_version"] = unsupported
+        with pytest.raises(ValueError):
+            TestCase.model_validate(payload)
 
 
 @pytest.mark.parametrize(

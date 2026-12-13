@@ -20,6 +20,7 @@ from typing import Any, Self
 
 import httpx
 
+from cagebounty.config.schema import MAX_REQUEST_BODY_BYTES
 from cagebounty.policy.scope import AuthorizedRequest, PolicyViolation, ScopePolicy
 from cagebounty.transport.interface import TransportLimits, TransportResponse
 
@@ -94,16 +95,28 @@ class HttpxTransport:
                 "Transport refused request not authorized by its bound ScopePolicy"
             )
 
-        expected_url = (
+        base_url = (
             f"http://127.0.0.1:{self._scope_policy.authorized_port}{authorized_request.path}"
         )
-        # Defense-in-depth re-assertion of MVP destination invariants prior to socket I/O.
+        expected_url = (
+            f"{base_url}?{authorized_request.query}" if authorized_request.query else base_url
+        )
+        body_ok = (
+            authorized_request.body is None
+            if authorized_request.method == "GET"
+            else (
+                isinstance(authorized_request.body, bytes)
+                and 0 < len(authorized_request.body) <= MAX_REQUEST_BODY_BYTES
+            )
+        )
+        # Defense-in-depth re-assertion of local destination invariants prior to socket I/O.
         if (
-            authorized_request.method != "GET"
+            authorized_request.method not in ("GET", "POST")
             or authorized_request.scheme != "http"
             or authorized_request.host != "127.0.0.1"
             or authorized_request.port != self._scope_policy.authorized_port
             or authorized_request.url != expected_url
+            or not body_ok
         ):
             raise PolicyViolation("AuthorizedRequest failed defense-in-depth invariant check")
 
@@ -120,6 +133,7 @@ class HttpxTransport:
                 authorized_request.method,
                 authorized_request.url,
                 headers=request_headers,
+                content=authorized_request.body,
             ) as response:
                 network_stream = response.extensions.get("network_stream")
                 peer_addr = (

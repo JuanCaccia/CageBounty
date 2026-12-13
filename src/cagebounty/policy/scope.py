@@ -1,17 +1,28 @@
-"""Mandatory MVP Scope Guard: strictly 127.0.0.1 + exact mock port + zero DNS (ADR-0002)."""
+"""Mandatory Local Scope Guard: strictly 127.0.0.1 + exact port + zero DNS (ADR-0002, ADR-0009)."""
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urlsplit
 
-from cagebounty.config.schema import HttpMethod, TestCase, validate_path_template
+from cagebounty.config.schema import (
+    MAX_REQUEST_BODY_BYTES,
+    HttpMethod,
+    TestCase,
+    validate_path_template,
+    validate_query_template,
+)
 
-_STRICT_MVP_URL_RE = re.compile(r"^http://127\.0\.0\.1:([1-9][0-9]{0,4})(/[^\s?#\\]*)$")
+_STRICT_LOCAL_URL_RE = re.compile(
+    r"^http://127\.0\.0\.1:([1-9][0-9]{0,4})(/[^\s?#\\]*)(?:\?([^\s#\\]*))?$"
+)
 _RESOURCE_ID_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_SINGLE_AUTH_COOKIE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}=[^\s;,]{4,}$")
 _FORBIDDEN_REQUEST_HEADERS = frozenset(
     {
         "host",
@@ -60,7 +71,7 @@ class RequestIntent:
 class AuthorizedRequest:
     """Immutable request approved by ScopePolicy; only this type may reach Transport.
 
-    Headers are excluded from repr/str to prevent runtime credential leakage.
+    Headers and body are excluded from repr/str to prevent runtime credential leakage.
     """
 
     method: HttpMethod
@@ -71,6 +82,8 @@ class AuthorizedRequest:
     url: str
     headers: tuple[tuple[str, str], ...] = field(repr=False)
     _policy_token: object = field(repr=False, compare=False)
+    query: str = ""
+    body: bytes | None = field(default=None, repr=False)
 
     def __str__(self) -> str:
         header_names = tuple(name for name, _ in self.headers)
@@ -94,6 +107,66 @@ def _match_path_template(template: str, path: str) -> bool:
     return True
 
 
+def _match_query_template(template: Mapping[str, str] | None, query: str) -> bool:
+    if template is None:
+        return query == ""
+    if not query or "%" in query:
+        return False
+    expected_items = sorted(template.items())
+    parts = query.split("&")
+    if len(parts) != len(expected_items):
+        return False
+    for part, (exp_key, exp_val) in zip(parts, expected_items, strict=True):
+        if "=" not in part:
+            return False
+        actual_key, actual_val = part.split("=", 1)
+        if actual_key != exp_key:
+            return False
+        if exp_val == "{resource_id}":
+            if not _RESOURCE_ID_SEGMENT_RE.fullmatch(actual_val):
+                return False
+        elif actual_val != exp_val:
+            return False
+    return True
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise PolicyViolation("Request JSON body must not contain duplicate keys")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constants(token: str) -> Any:
+    raise PolicyViolation(f"Request JSON body must not contain non-standard constant: {token!r}")
+
+
+def _validate_post_json_body(body: object, *, max_bytes: int) -> bytes:
+    if not isinstance(body, bytes) or not body:
+        raise PolicyViolation("Authorized POST requests require a non-empty UTF-8 JSON body")
+    if len(body) > max_bytes:
+        raise PolicyViolation(f"Request body exceeds maximum allowed size ({max_bytes} bytes)")
+    try:
+        text = body.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise PolicyViolation("Request body must be valid UTF-8") from exc
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constants,
+        )
+    except PolicyViolation:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+        raise PolicyViolation("Request body must be a valid JSON object") from exc
+    if not isinstance(parsed, dict):
+        raise PolicyViolation("Request JSON body root must be a JSON object")
+    return body
+
+
 def _validate_and_freeze_headers(
     headers: Mapping[str, str],
 ) -> tuple[tuple[str, str], ...]:
@@ -111,17 +184,19 @@ def _validate_and_freeze_headers(
             raise PolicyViolation(f"Duplicate request header is not permitted: {raw_name!r}")
         seen_lower.add(lower_name)
         if lower_name in _FORBIDDEN_REQUEST_HEADERS:
-            raise PolicyViolation(f"Header {raw_name!r} cannot be set on MVP requests")
+            raise PolicyViolation(f"Header {raw_name!r} cannot be set on local requests")
         if any((ord(ch) < 32 and ch != "\t") or ord(ch) >= 127 for ch in raw_value):
             raise PolicyViolation(
                 f"Forbidden control or non-ASCII characters in header {raw_name!r}"
             )
+        if lower_name == "cookie" and _SINGLE_AUTH_COOKIE_RE.fullmatch(raw_value) is None:
+            raise PolicyViolation("Cookie header must be a single 'name=value' auth cookie")
         frozen.append((raw_name, raw_value))
     return tuple(frozen)
 
 
 class ScopePolicy:
-    """Fail-closed MVP policy authorizing exclusively http://127.0.0.1:<authorized_port>."""
+    """Fail-closed local policy authorizing exclusively http://127.0.0.1:<authorized_port>."""
 
     def __init__(
         self,
@@ -129,6 +204,9 @@ class ScopePolicy:
         authorized_port: int,
         allowed_paths: tuple[str, ...],
         allowed_methods: tuple[HttpMethod, ...] = ("GET",),
+        allowed_query_template: Mapping[str, str] | None = None,
+        allow_request_body: bool = False,
+        max_request_body_bytes: int = MAX_REQUEST_BODY_BYTES,
     ) -> None:
         if (
             isinstance(authorized_port, bool)
@@ -143,12 +221,35 @@ class ScopePolicy:
             validated_paths = tuple(validate_path_template(p) for p in allowed_paths)
         except (TypeError, ValueError) as exc:
             raise PolicyViolation(f"Invalid allowed_paths entry: {exc}") from exc
-        if not allowed_methods or any(m != "GET" for m in allowed_methods):
-            raise PolicyViolation("MVP ScopePolicy only permits HTTP GET")
+        if not allowed_methods or any(m not in ("GET", "POST") for m in allowed_methods):
+            raise PolicyViolation("Local ScopePolicy only permits HTTP GET or opt-in POST")
+        if "POST" in allowed_methods and not allow_request_body:
+            raise PolicyViolation("HTTP POST requires explicit allow_request_body=True")
+        if allow_request_body and "POST" not in allowed_methods:
+            raise PolicyViolation("allow_request_body=True requires POST in allowed_methods")
+        if (
+            isinstance(max_request_body_bytes, bool)
+            or not isinstance(max_request_body_bytes, int)
+            or max_request_body_bytes < 2
+            or max_request_body_bytes > MAX_REQUEST_BODY_BYTES
+        ):
+            raise PolicyViolation(
+                f"max_request_body_bytes must be between 2 and {MAX_REQUEST_BODY_BYTES}"
+            )
+
+        validated_query: dict[str, str] | None = None
+        if allowed_query_template is not None:
+            try:
+                validated_query = validate_query_template(allowed_query_template)
+            except (TypeError, ValueError) as exc:
+                raise PolicyViolation(f"Invalid allowed_query_template: {exc}") from exc
 
         self._authorized_port = authorized_port
         self._allowed_paths = validated_paths
         self._allowed_methods = tuple(allowed_methods)
+        self._allowed_query_template = validated_query
+        self._allow_request_body = allow_request_body
+        self._max_request_body_bytes = max_request_body_bytes
         self._token = object()
 
     @classmethod
@@ -158,7 +259,7 @@ class ScopePolicy:
         *,
         authorized_mock_port: int,
     ) -> ScopePolicy:
-        """Bind policy to both validated TestCase and the runtime-authorized mock port."""
+        """Bind policy to both validated TestCase and the runtime-authorized local port."""
         if (
             isinstance(authorized_mock_port, bool)
             or not isinstance(authorized_mock_port, int)
@@ -172,6 +273,8 @@ class ScopePolicy:
             authorized_port=authorized_mock_port,
             allowed_paths=test_case.allowed_paths,
             allowed_methods=test_case.allowed_methods,
+            allowed_query_template=test_case.query_template,
+            allow_request_body=test_case.allow_request_body,
         )
 
     @property
@@ -179,28 +282,49 @@ class ScopePolicy:
         return self._authorized_port
 
     def is_authorized_request(self, request: object) -> bool:
-        """Verify token provenance and re-check all canonical MVP invariants (defense-in-depth)."""
+        """Verify token provenance and re-check all canonical invariants (defense-in-depth)."""
         if not isinstance(request, AuthorizedRequest):
             return False
-        expected_url = f"http://127.0.0.1:{self._authorized_port}{request.path}"
+        base_url = f"http://127.0.0.1:{self._authorized_port}{request.path}"
+        expected_url = f"{base_url}?{request.query}" if request.query else base_url
+        body_ok = (
+            request.body is None
+            if request.method == "GET"
+            else (
+                self._allow_request_body
+                and isinstance(request.body, bytes)
+                and 0 < len(request.body) <= self._max_request_body_bytes
+            )
+        )
         return (
             request._policy_token is self._token
-            and request.method == "GET"
+            and request.method in self._allowed_methods
             and request.scheme == "http"
             and request.host == "127.0.0.1"
             and request.port == self._authorized_port
             and request.url == expected_url
-            and _STRICT_MVP_URL_RE.fullmatch(request.url) is not None
+            and _STRICT_LOCAL_URL_RE.fullmatch(request.url) is not None
             and any(_match_path_template(tpl, request.path) for tpl in self._allowed_paths)
+            and _match_query_template(self._allowed_query_template, request.query)
+            and body_ok
         )
 
     def authorize(self, intent: RequestIntent) -> AuthorizedRequest:
         """Validate intent pre-DNS/pre-network and mint an AuthorizedRequest or raise."""
-        if intent.method != "GET" or intent.method not in self._allowed_methods:
-            raise PolicyViolation(f"HTTP method {intent.method!r} is not permitted in MVP")
+        if intent.method not in ("GET", "POST") or intent.method not in self._allowed_methods:
+            raise PolicyViolation(f"HTTP method {intent.method!r} is not permitted by ScopePolicy")
 
-        if intent.body is not None:
-            raise PolicyViolation("Request bodies are not permitted on MVP GET requests")
+        method: HttpMethod = "POST" if intent.method == "POST" else "GET"
+        validated_body: bytes | None = None
+        if method == "GET":
+            if intent.body is not None:
+                raise PolicyViolation("Request bodies are not permitted on GET requests")
+        else:
+            if not self._allow_request_body:
+                raise PolicyViolation("Request bodies are not enabled in this ScopePolicy")
+            validated_body = _validate_post_json_body(
+                intent.body, max_bytes=self._max_request_body_bytes
+            )
 
         url = intent.url
         if (
@@ -210,11 +334,12 @@ class ScopePolicy:
         ):
             raise PolicyViolation("URL must be a printable ASCII string")
 
-        match = _STRICT_MVP_URL_RE.fullmatch(url)
+        match = _STRICT_LOCAL_URL_RE.fullmatch(url)
         if match is None:
             raise PolicyViolation(
-                "Destination rejected: MVP allows only 'http://127.0.0.1:<port>/<path>' "
-                "with no hostnames, localhost, IPv6, userinfo, query, or fragment"
+                "Destination rejected: local mode allows only "
+                "'http://127.0.0.1:<port>/<path>[?<query>]' "
+                "with no hostnames, localhost, IPv6, userinfo, or fragment"
             )
 
         port = int(match.group(1))
@@ -223,6 +348,13 @@ class ScopePolicy:
                 f"Destination port {port} does not match authorized port {self._authorized_port}"
             )
 
+        path = match.group(2)
+        raw_query = match.group(3)
+        query = "" if raw_query is None else raw_query
+
+        if raw_query is not None and self._allowed_query_template is None:
+            raise PolicyViolation("Query strings are not permitted unless declared in TestCase")
+
         parsed = urlsplit(url)
         if (
             parsed.scheme != "http"
@@ -230,12 +362,11 @@ class ScopePolicy:
             or parsed.port != port
             or parsed.username is not None
             or parsed.password is not None
-            or parsed.query != ""
+            or parsed.query != query
             or parsed.fragment != ""
         ):
             raise PolicyViolation("URL failed canonical destination verification")
 
-        path = match.group(2)
         if parsed.path != path:
             raise PolicyViolation("URL path canonicalization mismatch")
         if "%" in path or "//" in path or path.endswith("/"):
@@ -248,15 +379,34 @@ class ScopePolicy:
         if not any(_match_path_template(tpl, path) for tpl in self._allowed_paths):
             raise PolicyViolation(f"Path {path!r} is not in allowed_paths")
 
+        if not _match_query_template(self._allowed_query_template, query):
+            raise PolicyViolation(f"Query {query!r} does not match authorized query_template")
+
         frozen_headers = _validate_and_freeze_headers(intent.headers)
+        if method == "POST":
+            ct_values = [val for name, val in frozen_headers if name.lower() == "content-type"]
+            if len(ct_values) != 1 or ct_values[0].split(";", 1)[0].strip().lower() != (
+                "application/json"
+            ):
+                raise PolicyViolation(
+                    "Authorized POST requests must set Content-Type: application/json"
+                )
+
+        canonical_url = (
+            f"http://127.0.0.1:{port}{path}?{query}"
+            if query
+            else f"http://127.0.0.1:{port}{path}"
+        )
 
         return AuthorizedRequest(
-            method="GET",
+            method=method,
             scheme="http",
             host="127.0.0.1",
             port=port,
             path=path,
-            url=f"http://127.0.0.1:{port}{path}",
+            url=canonical_url,
             headers=frozen_headers,
             _policy_token=self._token,
+            query=query,
+            body=validated_body,
         )

@@ -86,7 +86,12 @@ class RuntimeCredentials:
         return (self.secret_a, self.secret_b)
 
 
-def _validate_secret_value(ref_name: str, value: str | None) -> str:
+def _validate_secret_value(
+    ref_name: str,
+    value: str | None,
+    *,
+    auth_scheme: str = "bearer",
+) -> str:
     if value is None or not value.strip():
         raise MissingCredentialError(
             f"Required runtime credential environment variable {ref_name!r} is missing or empty"
@@ -103,6 +108,10 @@ def _validate_secret_value(ref_name: str, value: str | None) -> str:
         raise MissingCredentialError(
             f"Runtime credential {ref_name!r} contains forbidden control or non-ASCII characters"
         )
+    if auth_scheme == "cookie" and any(ch in value for ch in (";", ",", " ", "\t")):
+        raise MissingCredentialError(
+            f"Runtime cookie credential {ref_name!r} must not contain ';', ',', or whitespace"
+        )
     return value
 
 
@@ -111,11 +120,16 @@ def load_runtime_credentials(
     identity_b_ref: str,
     *,
     env: Mapping[str, str] | None = None,
+    auth_scheme: str = "bearer",
 ) -> RuntimeCredentials:
     """Resolve both identity credentials at runtime; fail closed if either is missing/identical."""
     source = os.environ if env is None else env
-    secret_a = _validate_secret_value(identity_a_ref, source.get(identity_a_ref))
-    secret_b = _validate_secret_value(identity_b_ref, source.get(identity_b_ref))
+    secret_a = _validate_secret_value(
+        identity_a_ref, source.get(identity_a_ref), auth_scheme=auth_scheme
+    )
+    secret_b = _validate_secret_value(
+        identity_b_ref, source.get(identity_b_ref), auth_scheme=auth_scheme
+    )
     if secret_a == secret_b:
         raise MissingCredentialError(
             "Runtime credentials for identity A and identity B must be distinct"
@@ -170,7 +184,12 @@ def _expand_secret_variants(secret: str) -> set[str]:
 class Redactor:
     """Scrubs sensitive headers and runtime secret values before logging, storage, or export."""
 
-    def __init__(self, secrets: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        secrets: Iterable[str] = (),
+        *,
+        extra_sensitive_headers: Iterable[str] = (),
+    ) -> None:
         variants: set[str] = set()
         for secret in secrets:
             if not secret:
@@ -183,6 +202,9 @@ class Redactor:
         )
         self._byte_patterns: tuple[bytes, ...] = tuple(
             p.encode("utf-8") for p in self._text_patterns
+        )
+        self._sensitive_headers: frozenset[str] = ALWAYS_REDACTED_HEADERS | frozenset(
+            h.strip().lower() for h in extra_sensitive_headers if h and h.strip()
         )
 
     def redact_text(self, text: str) -> str:
@@ -228,7 +250,7 @@ class Redactor:
         overflowed = False
         for name, value in items:
             raw_key = name.strip().lower()
-            is_sensitive = raw_key in ALWAYS_REDACTED_HEADERS
+            is_sensitive = raw_key in self._sensitive_headers
             is_safe = raw_key in safe_allowlist and not is_sensitive
             key = self._scrub_header_name(raw_key)[:MAX_HEADER_NAME_CHARS]
             if not key:
@@ -243,7 +265,7 @@ class Redactor:
                     (
                         k
                         for k in redacted
-                        if k not in safe_allowlist and k not in ALWAYS_REDACTED_HEADERS
+                        if k not in safe_allowlist and k not in self._sensitive_headers
                     ),
                     None,
                 )

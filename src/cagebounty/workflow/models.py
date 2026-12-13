@@ -20,6 +20,7 @@ class PlannedControl:
     method: HttpMethod
     url: str
     resource_id: str
+    body: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)

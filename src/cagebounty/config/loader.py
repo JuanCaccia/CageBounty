@@ -9,7 +9,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from cagebounty.config.schema import TestCase
+from cagebounty.config.schema import TestCase, TestSuiteManifest
+
+_MAX_SUITE_BYTES = 256 * 1024
 
 
 class ConfigError(ValueError):
@@ -29,14 +31,21 @@ def _reject_non_standard_constants(token: str) -> Any:
     raise ConfigError(f"Non-standard JSON constant is not allowed: {token!r}")
 
 
-def load_test_case(path: Path) -> TestCase:
-    """Load and validate a JSON TestCase file, failing closed on any error."""
+def _load_json_object(path: Path, *, label: str) -> dict[str, Any]:
+    if path.is_symlink():
+        raise ConfigError(f"Refusing symlinked {label} file: {path}")
     if not path.is_file():
-        raise ConfigError(f"Configuration file not found: {path}")
+        raise ConfigError(f"{label.capitalize()} file not found: {path}")
     try:
-        raw_text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ConfigError(f"Unable to read configuration file as UTF-8: {exc}") from exc
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        raise ConfigError(f"Unable to read {label} file: {exc}") from exc
+    if len(raw_bytes) > _MAX_SUITE_BYTES:
+        raise ConfigError(f"{label.capitalize()} file exceeds maximum size ({_MAX_SUITE_BYTES}B)")
+    try:
+        raw_text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"Unable to read {label} file as UTF-8: {exc}") from exc
 
     try:
         parsed = json.loads(
@@ -47,15 +56,39 @@ def load_test_case(path: Path) -> TestCase:
     except ConfigError:
         raise
     except (json.JSONDecodeError, RecursionError, ValueError) as exc:
-        raise ConfigError(f"Invalid JSON in configuration file: {exc}") from exc
+        raise ConfigError(f"Invalid JSON in {label} file: {exc}") from exc
 
     if not isinstance(parsed, dict):
-        raise ConfigError("Test-case configuration root must be a JSON object")
+        raise ConfigError(f"{label.capitalize()} root must be a JSON object")
+    return parsed
 
+
+def load_test_case(path: Path) -> TestCase:
+    """Load and validate a JSON TestCase file, failing closed on any error."""
+    parsed = _load_json_object(path, label="configuration")
     try:
         return TestCase.model_validate(parsed)
     except ValidationError as exc:
         raise ConfigError(f"Configuration validation failed: {exc}") from exc
+
+
+def load_test_suite(path: Path) -> tuple[TestSuiteManifest, tuple[tuple[Path, TestCase], ...]]:
+    """Load a local suite manifest and strictly validate every referenced TestCase."""
+    parsed = _load_json_object(path, label="suite")
+    try:
+        manifest = TestSuiteManifest.model_validate(parsed)
+    except ValidationError as exc:
+        raise ConfigError(f"Suite manifest validation failed: {exc}") from exc
+
+    base_dir = path.parent.resolve()
+    resolved_cases: list[tuple[Path, TestCase]] = []
+    for raw_entry in manifest.test_cases:
+        entry_path = Path(raw_entry)
+        candidate = entry_path if entry_path.is_absolute() else (base_dir / entry_path)
+        if candidate.is_symlink():
+            raise ConfigError(f"Suite references symlinked test case: {raw_entry}")
+        resolved_cases.append((candidate, load_test_case(candidate)))
+    return manifest, tuple(resolved_cases)
 
 
 def compute_config_digest(test_case: TestCase) -> str:

@@ -1,8 +1,8 @@
-"""Bundled local-only mock target bound strictly to 127.0.0.1 (TEST_STRATEGY.md §4).
+"""Bundled local-only mock target bound strictly to 127.0.0.1 (TEST_STRATEGY.md §4, ADR-0009).
 
-This fixture exists exclusively for local MVP verification of deterministic IDOR controls.
+This fixture exists exclusively for local verification of deterministic IDOR controls.
 It never embeds credentials, never binds outside 127.0.0.1, and suppresses request logging
-so authorization headers cannot leak to stderr.
+so authorization headers/cookies cannot leak to stderr.
 """
 
 from __future__ import annotations
@@ -18,10 +18,15 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self
+from urllib.parse import parse_qs, urlsplit
+
+from cagebounty.config.schema import MAX_REQUEST_BODY_BYTES, AuthScheme
 
 _LOOPBACK_HOST = "127.0.0.1"
 _RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _RESOURCE_PATH_RE = re.compile(r"^/api/v1/resources/([A-Za-z0-9_-]{1,64})$")
+_RESOURCE_LIST_PATH_RE = re.compile(r"^/api/v1/resources-list/([A-Za-z0-9_-]{1,64})$")
+_TEXT_RESOURCE_PATH_RE = re.compile(r"^/api/v1/text-resources/([A-Za-z0-9_-]{1,64})$")
 _MIN_TOKEN_LEN = 4
 
 
@@ -67,6 +72,9 @@ class MockTargetConfig:
     oversized_bytes: int = 128 * 1024
     exact_body_bytes: int = 4096
     redirect_location: str = "http://example.com/should-never-follow"
+    auth_scheme: AuthScheme = "bearer"
+    auth_header_name: str | None = None
+    auth_cookie_name: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -114,10 +122,15 @@ class MockTargetConfig:
             or self.exact_body_bytes > 4 * 1024 * 1024
         ):
             raise ValueError("exact_body_bytes must be between 64 and 4194304")
+        if self.auth_scheme == "header" and not self.auth_header_name:
+            raise ValueError("auth_header_name is required when auth_scheme='header'")
+        if self.auth_scheme == "cookie" and not self.auth_cookie_name:
+            raise ValueError("auth_cookie_name is required when auth_scheme='cookie'")
 
     def __str__(self) -> str:
         return (
             f"MockTargetConfig(mode={self.mode.value!r}, port={self.port}, "
+            f"auth_scheme={self.auth_scheme!r}, "
             f"resource_a_id={self.resource_a_id!r}, resource_b_id={self.resource_b_id!r}, "
             f"fault_mode={self.fault_mode.value!r})"
         )
@@ -176,15 +189,47 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         self._send_bytes(status, raw, extra_headers=extra_headers)
 
-    def _authenticate(self, config: MockTargetConfig) -> str | None:
-        auth_header = self.headers.get("Authorization")
-        if not auth_header or not auth_header.startswith("Bearer "):
+    def _send_text(
+        self,
+        status: int,
+        body: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self._send_bytes(
+            status,
+            body.encode("utf-8"),
+            content_type="text/plain; charset=utf-8",
+            extra_headers=extra_headers,
+        )
+
+    def _match_token(self, token: str | None, config: MockTargetConfig) -> str | None:
+        if not token:
             return None
-        token = auth_header[len("Bearer ") :]
         if hmac.compare_digest(token, config.token_a):
             return "identity_a"
         if hmac.compare_digest(token, config.token_b):
             return "identity_b"
+        return None
+
+    def _authenticate(self, config: MockTargetConfig) -> str | None:
+        if config.auth_scheme == "bearer":
+            auth_header = self.headers.get("Authorization")
+            if not auth_header or not auth_header.startswith("Bearer "):
+                return None
+            return self._match_token(auth_header[len("Bearer ") :], config)
+        if config.auth_scheme == "header":
+            assert config.auth_header_name is not None
+            return self._match_token(self.headers.get(config.auth_header_name), config)
+        assert config.auth_cookie_name is not None
+        raw_cookie = self.headers.get("Cookie")
+        if not raw_cookie:
+            return None
+        prefix = f"{config.auth_cookie_name}="
+        for part in raw_cookie.split(";"):
+            cleaned = part.strip()
+            if cleaned.startswith(prefix):
+                return self._match_token(cleaned[len(prefix) :], config)
         return None
 
     def _handle_cross_identity_fault(self, config: MockTargetConfig) -> bool:
@@ -288,31 +333,30 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
             self._send_json(999, {"error": "weird_status"})
             return True
 
-    def do_GET(self) -> None:
-        config = self.server.mock_config
+    def _record_request_metrics(self) -> None:
         with self.server.request_lock:
             self.server.request_count += 1
             if self.headers.get("Cookie") is not None:
                 self.server.received_cookie_count += 1
 
-        match = _RESOURCE_PATH_RE.fullmatch(self.path)
-        if match is None:
-            self._send_json(404, {"error": "not_found"})
-            return
-
-        identity = self._authenticate(config)
-        if identity is None:
-            self._send_json(401, {"error": "unauthorized"})
-            return
-
-        resource_id = match.group(1)
+    def _serve_resource(
+        self,
+        *,
+        config: MockTargetConfig,
+        identity: str,
+        resource_id: str,
+        format_kind: str,
+    ) -> None:
         resources: dict[str, tuple[str, str]] = {
             config.resource_a_id: ("identity_a", config.marker_a),
             config.resource_b_id: ("identity_b", config.marker_b),
         }
         entry = resources.get(resource_id)
         if entry is None:
-            self._send_json(404, {"error": "not_found"})
+            if format_kind == "text":
+                self._send_text(404, "not_found")
+            else:
+                self._send_json(404, {"error": "not_found"})
             return
 
         owner, marker = entry
@@ -321,12 +365,41 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
             return
 
         if is_cross_identity and config.mode is MockMode.SECURE:
-            self._send_json(403, {"error": "forbidden"})
+            if format_kind == "text":
+                self._send_text(403, "forbidden")
+            else:
+                self._send_json(403, {"error": "forbidden"})
             return
 
         extra_headers: dict[str, str] | None = None
         if not is_cross_identity and config.fault_mode is FaultMode.SET_COOKIE:
             extra_headers = {"Set-Cookie": "injected_session=attacker_value; Path=/"}
+
+        if format_kind == "text":
+            self._send_text(
+                200,
+                f"id={resource_id}\nowner={owner}\nmarker={marker}\n",
+                extra_headers=extra_headers,
+            )
+            return
+
+        if format_kind == "list":
+            self._send_json(
+                200,
+                {
+                    "data": {
+                        "items": [
+                            {
+                                "id": resource_id,
+                                "owner": owner,
+                                "marker": marker,
+                            }
+                        ]
+                    }
+                },
+                extra_headers=extra_headers,
+            )
+            return
 
         self._send_json(
             200,
@@ -338,6 +411,102 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
                 }
             },
             extra_headers=extra_headers,
+        )
+
+    def do_GET(self) -> None:
+        config = self.server.mock_config
+        self._record_request_metrics()
+
+        parsed = urlsplit(self.path)
+        format_kind = "object"
+        resource_id: str | None = None
+
+        if parsed.query:
+            if parsed.path == "/api/v1/resource":
+                qs = parse_qs(parsed.query, strict_parsing=False)
+                ids = qs.get("id", [])
+                if len(ids) == 1 and _RESOURCE_ID_RE.fullmatch(ids[0]):
+                    resource_id = ids[0]
+        else:
+            match = _RESOURCE_PATH_RE.fullmatch(parsed.path)
+            if match is not None:
+                resource_id = match.group(1)
+            else:
+                list_match = _RESOURCE_LIST_PATH_RE.fullmatch(parsed.path)
+                if list_match is not None:
+                    resource_id = list_match.group(1)
+                    format_kind = "list"
+                else:
+                    text_match = _TEXT_RESOURCE_PATH_RE.fullmatch(parsed.path)
+                    if text_match is not None:
+                        resource_id = text_match.group(1)
+                        format_kind = "text"
+
+        if resource_id is None:
+            self._send_json(404, {"error": "not_found"})
+            return
+
+        identity = self._authenticate(config)
+        if identity is None:
+            if format_kind == "text":
+                self._send_text(401, "unauthorized")
+            else:
+                self._send_json(401, {"error": "unauthorized"})
+            return
+
+        self._serve_resource(
+            config=config,
+            identity=identity,
+            resource_id=resource_id,
+            format_kind=format_kind,
+        )
+
+    def do_POST(self) -> None:
+        config = self.server.mock_config
+        self._record_request_metrics()
+
+        parsed = urlsplit(self.path)
+        if parsed.path != "/api/v1/resources/lookup" or parsed.query:
+            self._send_json(404, {"error": "not_found"})
+            return
+
+        identity = self._authenticate(config)
+        if identity is None:
+            self._send_json(401, {"error": "unauthorized"})
+            return
+
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            content_length = int(raw_len)
+        except ValueError:
+            self._send_json(400, {"error": "invalid_content_length"})
+            return
+        if content_length <= 0 or content_length > MAX_REQUEST_BODY_BYTES:
+            self._send_json(400, {"error": "invalid_body_length"})
+            return
+
+        raw_body = self.rfile.read(content_length)
+        try:
+            payload = json.loads(raw_body.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"error": "invalid_json"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "json_root_not_object"})
+            return
+
+        resource_id: Any = payload.get("resource_id")
+        if resource_id is None and isinstance(payload.get("variables"), dict):
+            resource_id = payload["variables"].get("id")
+        if not isinstance(resource_id, str) or not _RESOURCE_ID_RE.fullmatch(resource_id):
+            self._send_json(400, {"error": "missing_or_invalid_resource_id"})
+            return
+
+        self._serve_resource(
+            config=config,
+            identity=identity,
+            resource_id=resource_id,
+            format_kind="object",
         )
 
 

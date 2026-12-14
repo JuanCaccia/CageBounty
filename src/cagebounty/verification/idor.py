@@ -81,6 +81,9 @@ def _parse_json_object(body_bytes: bytes | None) -> tuple[dict[str, Any], str]:
     return parsed, text
 
 
+_MISSING = object()
+
+
 def _extract_value_at_path(
     data: Any,
     path: tuple[JsonPathSegment, ...],
@@ -89,15 +92,26 @@ def _extract_value_at_path(
     for segment in path:
         if isinstance(segment, int) and not isinstance(segment, bool):
             if not isinstance(current, list) or segment < 0 or segment >= len(current):
-                return None
+                return _MISSING
             current = current[segment]
         elif isinstance(segment, str):
             if not isinstance(current, dict) or segment not in current:
-                return None
+                return _MISSING
             current = current[segment]
         else:
-            return None
+            return _MISSING
     return current
+
+
+def _has_explicit_empty_value_at_path(
+    data: dict[str, Any],
+    path: tuple[JsonPathSegment, ...],
+) -> bool:
+    """Return True only if path exists in JSON and its value is explicitly null, [], or {}."""
+    value = _extract_value_at_path(data, path)
+    if value is _MISSING:
+        return False
+    return value is None or value == [] or value == {}
 
 
 def _extract_string_at_path(
@@ -107,6 +121,8 @@ def _extract_string_at_path(
     allow_int_coercion: bool = False,
 ) -> str | None:
     value = _extract_value_at_path(data, path)
+    if value is _MISSING:
+        return None
     if isinstance(value, str):
         return value
     if allow_int_coercion and type(value) is int:
@@ -393,6 +409,20 @@ class IdorVerifier:
                 "CROSS_IDENTITY_DENIED_WITHOUT_MARKER_B",
             )
 
+        if (
+            contract.disproven_empty_json_path is not None
+            and cross.record.response_status is not None
+            and 200 <= cross.record.response_status < 300
+            and _has_explicit_empty_value_at_path(cross_json, contract.disproven_empty_json_path)
+        ):
+            return _result(
+                VerdictStatus.DISPROVEN,
+                "IDOR-DISPROVEN-EMPTY-001",
+                "POSITIVE_CONTROL_VALID",
+                "NEGATIVE_CONTROL_VALID",
+                "CROSS_IDENTITY_EMPTY_AT_CONTRACT_PATH",
+            )
+
         return _result(
             VerdictStatus.UNRESOLVED,
             "IDOR-UNRESOLVED-INCONCLUSIVE",
@@ -509,7 +539,15 @@ class IdorVerifier:
     def _is_negative_control_valid(
         item: EvidenceItem, test_case: TestCase, contract: FixtureContract
     ) -> bool:
-        if item.record.response_status not in contract.negative_expected_statuses:
+        status = item.record.response_status
+        is_expected_4xx = status in contract.negative_expected_statuses
+        is_soft_2xx_candidate = (
+            contract.response_mode == "json_path"
+            and contract.negative_empty_json_path is not None
+            and status is not None
+            and 200 <= status < 300
+        )
+        if not (is_expected_4xx or is_soft_2xx_candidate):
             return False
         if not _has_expected_content_type(item.record, contract):
             return False
@@ -543,9 +581,14 @@ class IdorVerifier:
             record=item.record,
         ):
             return False
-        return not _marker_present_anywhere(
+        if _marker_present_anywhere(
             marker=test_case.marker_b,
             raw_text=raw_text,
             parsed_json=parsed,
             record=item.record,
-        )
+        ):
+            return False
+        if is_soft_2xx_candidate and not is_expected_4xx:
+            assert contract.negative_empty_json_path is not None
+            return _has_explicit_empty_value_at_path(parsed, contract.negative_empty_json_path)
+        return True

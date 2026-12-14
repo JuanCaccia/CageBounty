@@ -28,6 +28,7 @@ from cagebounty.config.authoring import (
     build_test_case_template,
     parse_body_template_json,
     parse_query_params,
+    parse_status_codes,
 )
 from cagebounty.config.loader import (
     ConfigError,
@@ -292,6 +293,38 @@ def build_parser() -> argparse.ArgumentParser:
         "--expected-content-type",
         default="application/json",
         help="Expected response MIME media type prefix (default: application/json).",
+    )
+    p_init.add_argument(
+        "--negative-statuses",
+        default=None,
+        help=(
+            "Comma-separated 4xx HTTP status codes accepted for the negative control "
+            "(default: 404; e.g. 400,404)."
+        ),
+    )
+    p_init.add_argument(
+        "--disproven-statuses",
+        default=None,
+        help=(
+            "Comma-separated 4xx HTTP status codes accepted as cross-identity denial "
+            "(default: 403,404; e.g. 400,403,404)."
+        ),
+    )
+    p_init.add_argument(
+        "--negative-empty-json-path",
+        default=None,
+        help=(
+            "Opt-in dot-separated JSON path that must explicitly be null/[]/{} on HTTP 2xx "
+            "soft-404 negative controls (e.g. data)."
+        ),
+    )
+    p_init.add_argument(
+        "--disproven-empty-json-path",
+        default=None,
+        help=(
+            "Opt-in dot-separated JSON path that must explicitly be null/[]/{} on HTTP 2xx "
+            "cross-identity denial responses (e.g. data.order)."
+        ),
     )
     p_init.add_argument(
         "--force",
@@ -628,6 +661,16 @@ def _cmd_init(args: argparse.Namespace) -> int:
             if args.body_template is not None
             else None
         )
+        negative_statuses = (
+            parse_status_codes(args.negative_statuses)
+            if args.negative_statuses is not None
+            else (404,)
+        )
+        disproven_statuses = (
+            parse_status_codes(args.disproven_statuses)
+            if args.disproven_statuses is not None
+            else (403, 404)
+        )
         template = build_test_case_template(
             name=args.name,
             port=args.port,
@@ -642,6 +685,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
             generate_markers=args.generate_markers,
             marker_json_path=args.marker_json_path,
             resource_id_json_path=id_path,
+            negative_expected_statuses=negative_statuses,
+            disproven_expected_statuses=disproven_statuses,
+            negative_empty_json_path=args.negative_empty_json_path,
+            disproven_empty_json_path=args.disproven_empty_json_path,
             method=args.method,
             auth_scheme=args.auth_scheme,
             auth_header_name=args.auth_header_name,

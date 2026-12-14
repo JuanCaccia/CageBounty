@@ -10,13 +10,15 @@ from uuid import uuid4
 
 import pytest
 
+from cagebounty.cli import main as cli_main
 from cagebounty.config.authoring import (
     build_test_case_template,
     parse_body_template_json,
     parse_json_field_path,
     parse_query_params,
+    parse_status_codes,
 )
-from cagebounty.config.loader import ConfigError, load_test_suite
+from cagebounty.config.loader import ConfigError, load_test_case, load_test_suite
 from cagebounty.config.schema import (
     AuthProfile,
     FixtureContract,
@@ -376,3 +378,268 @@ def test_load_test_suite_rejects_symlinks_and_loads_valid_cases(tmp_path: Path) 
     )
     with pytest.raises(ConfigError, match="symlinked"):
         load_test_suite(bad_suite)
+
+
+def test_empty_json_path_schema_guards_and_status_parser() -> None:
+    assert parse_status_codes("400, 404") == (400, 404)
+    assert parse_status_codes("403") == (403,)
+    for bad in ("", "   ", "400,,404", "abc", "400,400", "99", "600", "404\u202e"):
+        with pytest.raises(ValueError):
+            parse_status_codes(bad)
+
+    # schema_version=1 rejects negative_empty_json_path and disproven_empty_json_path
+    v1 = _v2_base_payload()
+    v1["schema_version"] = 1
+    with pytest.raises(ValueError, match="schema_version=2"):
+        TestCase.model_validate(dict(v1, fixture_contract={"negative_empty_json_path": ["data"]}))
+    with pytest.raises(ValueError, match="schema_version=2"):
+        TestCase.model_validate(
+            dict(v1, fixture_contract={"disproven_empty_json_path": ["data", "order"]})
+        )
+
+    # response_mode='text_exact' rejects empty JSON paths
+    with pytest.raises(ValueError, match="response_mode='json_path'"):
+        FixtureContract.model_validate(
+            {"response_mode": "text_exact", "negative_empty_json_path": ["data"]}
+        )
+    with pytest.raises(ValueError, match="response_mode='json_path'"):
+        FixtureContract.model_validate(
+            {"response_mode": "text_exact", "disproven_empty_json_path": ["data"]}
+        )
+
+
+def test_verifier_soft_404_negative_and_empty_disproven_fail_closed() -> None:
+    run_id = uuid4()
+    now = datetime.now(UTC)
+
+    def _mk(control: ControlType, seq: int, url: str, status: int, body: bytes) -> EvidenceItem:
+        rec = create_evidence_record(
+            run_id=run_id,
+            control_type=control,
+            sequence_number=seq,
+            request_method="GET",
+            request_url_redacted=url,
+            request_headers_redacted={"accept": "application/json"},
+            request_body_digest=None,
+            response_status=status,
+            response_headers_redacted={"content-type": "application/json; charset=utf-8"},
+            response_body_location=None,
+            response_body_bytes=body,
+            started_at=now,
+            duration_ms=2,
+        )
+        return EvidenceItem(record=rec, body_bytes=body)
+
+    # Mirrors OWASP Juice Shop /rest/basket/{id}: 200 {"status":"success","data":null} on 999999
+    tc_soft = build_test_case_template(
+        port=3000,
+        path_template="/rest/basket/{resource_id}",
+        resource_a_id="6",
+        resource_b_id="7",
+        negative_resource_id="999999",
+        marker_a="Apple Juice (1000ml)",
+        marker_b="Orange Juice (1000ml)",
+        marker_json_path="data.Products.[0].name",
+        resource_id_json_path="data.id",
+        negative_empty_json_path="data",
+    )
+    assert tc_soft.schema_version == 2
+
+    pos = _mk(
+        ControlType.POSITIVE,
+        1,
+        "http://127.0.0.1:3000/rest/basket/6",
+        200,
+        b'{"status":"success","data":{"id":6,"Products":[{"name":"Apple Juice (1000ml)"}]}}',
+    )
+    neg_null = _mk(
+        ControlType.NEGATIVE,
+        2,
+        "http://127.0.0.1:3000/rest/basket/999999",
+        200,
+        b'{"status":"success","data":null}',
+    )
+    cross_leak = _mk(
+        ControlType.CROSS_IDENTITY,
+        3,
+        "http://127.0.0.1:3000/rest/basket/7",
+        200,
+        b'{"status":"success","data":{"id":7,"Products":[{"name":"Orange Juice (1000ml)"}]}}',
+    )
+
+    v_conf = IdorVerifier().evaluate(run_id, tc_soft, (pos, neg_null, cross_leak))
+    assert v_conf.status is VerdictStatus.CONFIRMED
+    assert v_conf.rule_id == "IDOR-CONFIRMED-001"
+
+    # Explicit [] and {} are also accepted as empty values at negative_empty_json_path
+    for empty_body in (b'{"status":"success","data":[]}', b'{"status":"success","data":{}}'):
+        neg_empty = _mk(
+            ControlType.NEGATIVE, 2, "http://127.0.0.1:3000/rest/basket/999999", 200, empty_body
+        )
+        assert IdorVerifier().evaluate(run_id, tc_soft, (pos, neg_empty, cross_leak)).status is (
+            VerdictStatus.CONFIRMED
+        )
+
+    # Missing key, non-empty value, or leaked marker in negative control MUST fail closed
+    for bad_neg_body in (
+        b'{"status":"success"}',
+        b'{"status":"success","data":{"id":999999}}',
+        b'{"status":"success","data":null,"debug":"Apple Juice (1000ml)"}',
+        b'{"status":"success","data":null,"debug":"Orange Juice (1000ml)"}',
+    ):
+        neg_bad = _mk(
+            ControlType.NEGATIVE, 2, "http://127.0.0.1:3000/rest/basket/999999", 200, bad_neg_body
+        )
+        v_bad = IdorVerifier().evaluate(run_id, tc_soft, (pos, neg_bad, cross_leak))
+        assert v_bad.status is VerdictStatus.UNRESOLVED
+        assert v_bad.rule_id == "IDOR-UNRESOLVED-NEGATIVE-CONTROL"
+
+    # Without negative_empty_json_path configured, 200 {"data":null} MUST fail closed
+    tc_strict = build_test_case_template(
+        port=3000,
+        path_template="/rest/basket/{resource_id}",
+        resource_a_id="6",
+        resource_b_id="7",
+        negative_resource_id="999999",
+        marker_a="Apple Juice (1000ml)",
+        marker_b="Orange Juice (1000ml)",
+        marker_json_path="data.Products.[0].name",
+        resource_id_json_path="data.id",
+    )
+    v_strict = IdorVerifier().evaluate(run_id, tc_strict, (pos, neg_null, cross_leak))
+    assert v_strict.status is VerdictStatus.UNRESOLVED
+    assert v_strict.rule_id == "IDOR-UNRESOLVED-NEGATIVE-CONTROL"
+
+    # Empty-JSON cross-identity denial (e.g. GraphQL 200 {"data":{"order":null}})
+    tc_gql = build_test_case_template(
+        port=3000,
+        path_template="/api/orders/{resource_id}",
+        resource_a_id="10",
+        resource_b_id="20",
+        negative_resource_id="999",
+        marker_a="SYNTH_ORD_A",
+        marker_b="SYNTH_ORD_B",
+        marker_json_path="data.order.secret",
+        resource_id_json_path="data.order.id",
+        negative_empty_json_path="data.order",
+        disproven_empty_json_path="data.order",
+    )
+    pos_ord = _mk(
+        ControlType.POSITIVE,
+        1,
+        "http://127.0.0.1:3000/api/orders/10",
+        200,
+        b'{"data":{"order":{"id":10,"secret":"SYNTH_ORD_A"}}}',
+    )
+    neg_ord = _mk(
+        ControlType.NEGATIVE,
+        2,
+        "http://127.0.0.1:3000/api/orders/999",
+        200,
+        b'{"data":{"order":null}}',
+    )
+    cross_null = _mk(
+        ControlType.CROSS_IDENTITY,
+        3,
+        "http://127.0.0.1:3000/api/orders/20",
+        200,
+        b'{"data":{"order":null}}',
+    )
+    v_disp = IdorVerifier().evaluate(run_id, tc_gql, (pos_ord, neg_ord, cross_null))
+    assert v_disp.status is VerdictStatus.DISPROVEN
+    assert v_disp.rule_id == "IDOR-DISPROVEN-EMPTY-001"
+    assert "CROSS_IDENTITY_EMPTY_AT_CONTRACT_PATH" in v_disp.reason_codes
+
+    # Leaking marker_b elsewhere still forces UNRESOLVED even if data.order is null
+    cross_null_leak = _mk(
+        ControlType.CROSS_IDENTITY,
+        3,
+        "http://127.0.0.1:3000/api/orders/20",
+        200,
+        b'{"data":{"order":null},"errors":[{"message":"denied SYNTH_ORD_B"}]}',
+    )
+    v_leak = IdorVerifier().evaluate(run_id, tc_gql, (pos_ord, neg_ord, cross_null_leak))
+    assert v_leak.status is VerdictStatus.UNRESOLVED
+    assert v_leak.rule_id == "IDOR-UNRESOLVED-OFF-CONTRACT-MARKER"
+
+    # Missing key at disproven_empty_json_path must NOT produce DISPROVEN
+    cross_missing = _mk(
+        ControlType.CROSS_IDENTITY,
+        3,
+        "http://127.0.0.1:3000/api/orders/20",
+        200,
+        b'{"data":{}}',
+    )
+    v_missing = IdorVerifier().evaluate(run_id, tc_gql, (pos_ord, neg_ord, cross_missing))
+    assert v_missing.status is VerdictStatus.UNRESOLVED
+
+
+def test_cli_init_supports_status_lists_and_empty_json_paths(tmp_path: Path) -> None:
+    addr_out = tmp_path / "address.json"
+    rc1 = cli_main(
+        [
+            "init",
+            "--output",
+            str(addr_out),
+            "--port",
+            "3000",
+            "--path-template",
+            "/api/Addresss/{resource_id}",
+            "--marker-json-path",
+            "data.streetAddress",
+            "--resource-id-json-path",
+            "data.id",
+            "--negative-statuses",
+            "400,404",
+            "--disproven-statuses",
+            "400,403,404",
+            "--generate-markers",
+        ]
+    )
+    assert rc1 == 0
+    tc_addr = load_test_case(addr_out)
+    assert tc_addr.fixture_contract.negative_expected_statuses == (400, 404)
+    assert tc_addr.fixture_contract.disproven_expected_statuses == (400, 403, 404)
+    assert tc_addr.fixture_contract.negative_empty_json_path is None
+
+    basket_out = tmp_path / "basket.json"
+    rc2 = cli_main(
+        [
+            "init",
+            "--output",
+            str(basket_out),
+            "--port",
+            "3000",
+            "--path-template",
+            "/rest/basket/{resource_id}",
+            "--marker-json-path",
+            "data.Products.[0].name",
+            "--resource-id-json-path",
+            "data.id",
+            "--negative-empty-json-path",
+            "data",
+            "--disproven-empty-json-path",
+            "data",
+            "--generate-markers",
+        ]
+    )
+    assert rc2 == 0
+    tc_basket = load_test_case(basket_out)
+    assert tc_basket.schema_version == 2
+    assert tc_basket.fixture_contract.negative_empty_json_path == ("data",)
+    assert tc_basket.fixture_contract.disproven_empty_json_path == ("data",)
+
+    # Non-4xx status code in --negative-statuses must fail closed (exit 2)
+    bad_out = tmp_path / "bad.json"
+    rc_bad = cli_main(
+        [
+            "init",
+            "--output",
+            str(bad_out),
+            "--negative-statuses",
+            "200",
+        ]
+    )
+    assert rc_bad == 2
+    assert not bad_out.exists()
+

@@ -82,6 +82,28 @@ def parse_body_template_json(raw_json: str) -> dict[str, Any]:
     return parsed
 
 
+def parse_status_codes(raw: str) -> tuple[int, ...]:
+    """Parse a comma-separated list of HTTP status codes (e.g. '400,404')."""
+    if not raw or not raw.strip():
+        raise ValueError("Status code list must be non-empty (e.g. '400,404')")
+    if contains_unsafe_unicode(raw):
+        raise ValueError("Status code list must not contain control or BiDi characters")
+    codes: list[int] = []
+    seen: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token or not token.isdigit():
+            raise ValueError(f"Invalid HTTP status code: {part!r}")
+        code = int(token)
+        if code < 100 or code > 599:
+            raise ValueError(f"HTTP status code out of range (100..599): {code}")
+        if code in seen:
+            raise ValueError(f"Duplicate HTTP status code: {code}")
+        seen.add(code)
+        codes.append(code)
+    return tuple(codes)
+
+
 def generate_synthetic_marker(label: str) -> str:
     """Generate a unique, clearly synthetic marker string (never real personal data)."""
     cleaned = "".join(ch for ch in label.upper() if ch.isalnum() or ch == "_")[:16] or "ID"
@@ -103,6 +125,10 @@ def build_test_case_template(
     generate_markers: bool = False,
     marker_json_path: str = "resource.marker",
     resource_id_json_path: str | None = "resource.id",
+    negative_expected_statuses: tuple[int, ...] = (404,),
+    disproven_expected_statuses: tuple[int, ...] = (403, 404),
+    negative_empty_json_path: str | None = None,
+    disproven_empty_json_path: str | None = None,
     method: HttpMethod = "GET",
     auth_scheme: AuthScheme = "bearer",
     auth_header_name: str | None = None,
@@ -121,10 +147,24 @@ def build_test_case_template(
     parsed_id_path = (
         None if resource_id_json_path is None else parse_json_field_path(resource_id_json_path)
     )
+    parsed_neg_empty_path = (
+        None
+        if negative_empty_json_path is None
+        else parse_json_field_path(negative_empty_json_path)
+    )
+    parsed_disp_empty_path = (
+        None
+        if disproven_empty_json_path is None
+        else parse_json_field_path(disproven_empty_json_path)
+    )
     contract = FixtureContract(
         response_mode=response_mode,
         marker_json_path=parsed_marker_path,
         resource_id_json_path=parsed_id_path,
+        negative_expected_statuses=negative_expected_statuses,
+        disproven_expected_statuses=disproven_expected_statuses,
+        negative_empty_json_path=parsed_neg_empty_path,
+        disproven_empty_json_path=parsed_disp_empty_path,
         expected_content_type_prefix=expected_content_type_prefix,
     )
     auth_profile = AuthProfile(
@@ -139,6 +179,8 @@ def build_test_case_template(
         or query_template is not None
         or request_body_template is not None
         or response_mode != "json_path"
+        or parsed_neg_empty_path is not None
+        or parsed_disp_empty_path is not None
         or any(isinstance(seg, int) for seg in parsed_marker_path)
         or (parsed_id_path is not None and any(isinstance(seg, int) for seg in parsed_id_path))
         or "{resource_id}" not in path_template

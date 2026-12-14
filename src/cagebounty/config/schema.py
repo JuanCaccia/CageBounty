@@ -279,6 +279,8 @@ class FixtureContract(BaseModel):
     positive_expected_status: int = Field(default=200, ge=200, le=299)
     negative_expected_statuses: tuple[int, ...] = (404,)
     disproven_expected_statuses: tuple[int, ...] = (403, 404)
+    negative_empty_json_path: tuple[JsonPathSegment, ...] | None = None
+    disproven_empty_json_path: tuple[JsonPathSegment, ...] | None = None
     cross_identity_confirmed_status: int = Field(default=200, ge=200, le=299)
     expected_content_type_prefix: str = "application/json"
     max_response_bytes: int = Field(default=65536, ge=1024, le=1048576)
@@ -288,9 +290,14 @@ class FixtureContract(BaseModel):
     def _check_marker_path(cls, value: Any) -> Any:
         return _validate_json_path_segments(value, allow_none=False)
 
-    @field_validator("resource_id_json_path", mode="before")
+    @field_validator(
+        "resource_id_json_path",
+        "negative_empty_json_path",
+        "disproven_empty_json_path",
+        mode="before",
+    )
     @classmethod
-    def _check_resource_id_path(cls, value: Any) -> Any:
+    def _check_optional_json_paths(cls, value: Any) -> Any:
         return _validate_json_path_segments(value, allow_none=True)
 
     @field_validator("negative_expected_statuses", "disproven_expected_statuses")
@@ -309,6 +316,18 @@ class FixtureContract(BaseModel):
         if not cleaned or "/" not in cleaned:
             raise ValueError("expected_content_type_prefix must be a valid MIME prefix")
         return cleaned
+
+    @model_validator(mode="after")
+    def _check_empty_path_mode_compatibility(self) -> FixtureContract:
+        if self.response_mode != "json_path" and (
+            self.negative_empty_json_path is not None
+            or self.disproven_empty_json_path is not None
+        ):
+            raise ValueError(
+                "negative_empty_json_path / disproven_empty_json_path require "
+                "response_mode='json_path'"
+            )
+        return self
 
 
 _LIVE_ORIGIN_RE = re.compile(
@@ -523,6 +542,13 @@ class TestCase(BaseModel):
                 raise ValueError("request_body_template requires schema_version=2")
             if self.fixture_contract.response_mode != "json_path":
                 raise ValueError("response_mode='text_exact' requires schema_version=2")
+            if (
+                self.fixture_contract.negative_empty_json_path is not None
+                or self.fixture_contract.disproven_empty_json_path is not None
+            ):
+                raise ValueError(
+                    "negative_empty_json_path / disproven_empty_json_path require schema_version=2"
+                )
             if any(isinstance(seg, int) for seg in self.fixture_contract.marker_json_path) or (
                 self.fixture_contract.resource_id_json_path is not None
                 and any(

@@ -2,9 +2,9 @@
 
 Evidence-first, local-first security research assistant focused on deterministic Broken Access Control / IDOR verification against a bundled local mock target.
 
-> Status: Phases 0–8 complete & verified (273 automated tests passing; **Phases 6, 7 & 8 manually verified end-to-end**, including Phase 8 **live public HTTPS** validation `CONFIRMED -> DISPROVEN` with DNS public IP pinning, TLS SNI, rate limiting, `--kill-switch-file`, hash-chained `audit-verify`, and zero-secret persistence).
+> Status: Phases 0–8 complete & verified (276 automated tests passing; **Phases 6, 7 & 8 manually verified end-to-end**, including Phase 8 **live public HTTPS** validation `CONFIRMED -> DISPROVEN` against VAmPI over Cloudflare Quick Tunnel and real-world **OWASP Juice Shop** suite validation `DISPROVEN` on `/api/Addresss/{id}` + `CONFIRMED` on `/rest/basket/{id}` with opt-in soft-404 contracts, `verify` VALID, disclosure export, and zero-secret persistence).
 
-- **Manual de uso detallado (con guía paso a paso contra VAmPI):** [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
+- **Manual de uso detallado (guías paso a paso con VAmPI y OWASP Juice Shop):** [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 - **Architecture Decision Records (ADRs):** [docs/adr/](docs/adr/)
 
 ## Safety & Integrity Guarantees

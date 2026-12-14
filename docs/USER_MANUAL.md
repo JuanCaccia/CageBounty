@@ -473,11 +473,28 @@ unset CAGEBOUNTY_TOKEN_A CAGEBOUNTY_TOKEN_B RUN_VULN RUN_SAFE
 
 ---
 
-## 7. Solución de problemas frecuentes
+## 7. Validación real adicional: OWASP Juice Shop (`127.0.0.1:3000`)
+
+> **Estado:** Probada y verificada de punta a punta contra **OWASP Juice Shop** (`bkimminich/juice-shop` en Podman local `127.0.0.1:3000`, `2026-12-14`) usando `run-suite`, `verify`, `export --template disclosure` y chequeo de cero secretos en disco.
+
+Esta validación puso a prueba dos comportamientos frecuentes en APIs reales y GraphQL usando los flags *opt-in* de `cagebounty init`:
+
+1. **`GET /api/Addresss/{id}` (protegido):** devuelve `HTTP 400 Bad Request` (`{"status":"error","data":"Malicious activity detected."}`) tanto para IDs inexistentes como para accesos cross-identity → configurado con `--negative-statuses 400,404 --disproven-statuses 400,403,404`.
+2. **`GET /rest/basket/{id}` (BOLA/IDOR clásico con soft-404):** devuelve `HTTP 200 OK` con `{"status":"success","data":null}` para el ID inexistente `999999`, y filtra `data.Products.[0].name` + `data.id` del basket de Bob cuando lo pide Alice → configurado con `--negative-empty-json-path data --disproven-empty-json-path data` (que exige explícitamente `null`, `[]` o `{}` en el path declarado y cero marcadores en toda la respuesta).
+
+**Resultados verificados (`run-suite` + `verify` + `export`):**
+- **Suite (`OWASP Juice Shop BOLA Suite`):** `Total Cases: 2`, `CONFIRMED: 1`, `DISPROVEN: 1`, `UNRESOLVED: 0`.
+  - `Juice Shop Address BOLA check` (`Run ID a49dde2f-4857-4707-b4c3-48e2d4e74765`) → **`DISPROVEN`** (`IDOR-DISPROVEN-001`), `verify` → `Config Digest: VALID`, `Verdict Check: VALID (OK)`, `Overall: VALID` en los 3 controles.
+  - `Juice Shop Basket BOLA check` (`Run ID 7f7e7afd-ad38-4635-b93f-26b0a795c932`) → **`CONFIRMED`** (`IDOR-CONFIRMED-001`), `verify` → `Config Digest: VALID`, `Verdict Check: VALID (OK)`, `Overall: VALID` en los 3 controles.
+- **Reporte y redacción:** `export --format markdown --template disclosure` generado sin errores y `grep -rn "$CAGEBOUNTY_TOKEN_A"` sobre el directorio de evidencia y el reporte confirmó `OK: 0 secretos en disco`.
+
+---
+
+## 8. Solución de problemas frecuentes
 
 - **`POSITIVE_CONTROL_INVALID` (`status=401`):** En VAmPI los JWT expiran en 60 segundos por defecto. Levanta el contenedor con `-e tokentimetolive=600` y vuelve a hacer login antes de ejecutar `cagebounty run`.
 - **`Error: explicit local target authorization is required` (exit `2`):** `cagebounty run` falla cerrado si no indicas `--authorized-port <PORT>` (coincidiendo exactamente con `target_origin`) o `--mock-mode {secure,vulnerable}`.
 - **`unrecognized arguments: --data-dir`:** `--data-dir` es una opción **global** y debe ir **antes** del subcomando (`cagebounty --data-dir /tmp/dir runs`, no `cagebounty runs --data-dir /tmp/dir`).
-- **`UNRESOLVED` tras un `401` o `403` inesperado en otro lab local:** Revisa `fixture_contract` en tu archivo JSON (`disproven_expected_statuses`, `negative_expected_statuses`, `marker_json_path`, `expected_content_type_prefix`). CageBounty nunca asume un hallazgo si la respuesta no cumple el contrato exacto.
+- **`UNRESOLVED` tras un `400`/`401`/`403` o un soft-404 `200 {"data":null}`:** Usa `--negative-statuses` / `--disproven-statuses` para códigos `4xx` esperados o `--negative-empty-json-path` / `--disproven-empty-json-path` (opt-in, `schema_version >= 2`) para respuestas JSON vacías (`null`, `[]`, `{}`). CageBounty nunca asume un hallazgo si la respuesta no cumple el contrato exacto.
 - **Exit code `1` en `verify`, `inspect`, `export` o `compare`:** Algún archivo en `bodies/` o registro en SQLite no coincide con su SHA-256 o con la re-evaluación determinista. CageBounty fuerza el veredicto efectivo a `UNRESOLVED` (`IDOR-UNRESOLVED-INTEGRITY`).
 - **¿Cómo probar apps locales con cookies, query params o respuestas `text/plain` / `text/html`?** Desde **Fase 6 (`schema_version: 2`)**, `cagebounty init` soporta `--auth-scheme cookie --auth-cookie-name PHPSESSID` (o `--auth-scheme header --auth-header-name X-API-Key`), `--query-param "id={resource_id}"`, `--method POST --body-template '{"resource_id":"{resource_id}"}'`, índices de array en JSON (`data.items.[0].marker`) y `--response-mode text_exact --expected-content-type text/html`, manteniendo estrictamente el límite `127.0.0.1` y redacción previa a disco.

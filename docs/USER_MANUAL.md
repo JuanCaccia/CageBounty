@@ -249,6 +249,15 @@ grep -rn "$CAGEBOUNTY_TOKEN_A" /tmp/cb-live || echo "OK: 0 secretos en disco"
 - **Anti-SSRF / DNS validation:** `State: REJECTED_BY_POLICY`, `Verdict: UNRESOLVED`, `Rule ID: IDOR-UNRESOLVED-POLICY-REJECTED`, `Failure note: DNS resolution for 'localtest.me' returned non-public/forbidden IP '::1'`.
 - **Audit log encadenado y redacción:** `audit-verify` -> `Entries: 12`, `Integrity: VALID (ok)` y `OK: 0 secretos en disco`.
 
+#### Nivel 2 — Validación en vivo sobre HTTPS público real (`VAmPI` detrás de Cloudflare Quick Tunnel)
+
+> **Estado:** Probada y verificada de punta a punta contra HTTPS público real (`2026-12-14`, túnel efímero `https://<random>.trycloudflare.com` en edge Cloudflare `EZE`, certificado TLS válido, resolución DNS pública + IP pinning + TLS SNI + `Host` preservado).
+
+- **Corrida vulnerable (`vulnerable=1`):** `Run ID 438676d3-5e2a-46b2-b7ac-3381bb829bc3` → **`CONFIRMED`** (`IDOR-CONFIRMED-001`), `verify` → `Overall: VALID` en los 3 controles.
+- **Corrida segura (`vulnerable=0`):** `Run ID 619c817e-4599-4110-8bd9-5346961d05e1` → **`DISPROVEN`** (`IDOR-DISPROVEN-001`, tiempos reales sobre HTTPS: `782ms`, `338ms`, `312ms`), `verify` → `Overall: VALID`.
+- **Comparación (`compare`):** transición `CONFIRMED -> DISPROVEN` (`POSITIVE`: `200 -> 200` sin cambio de body digest; `NEGATIVE`: `404 -> 404` sin cambio; `CROSS_IDENTITY`: `200 -> 404` con cambio de body digest).
+- **Auditoría y redacción:** `audit-verify` → `Entries: 13`, `Integrity: VALID (ok)` y `grep` confirmó `OK: 0 secretos en disco`.
+
 ---
 
 ## 6. Ejemplo práctico completo: VAmPI en Docker (`127.0.0.1:5000`)

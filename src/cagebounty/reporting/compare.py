@@ -129,7 +129,13 @@ def compare_runs(
         )
 
     both_valid = integrity_a.all_valid and integrity_b.all_valid
-    config_changed = bundle_a.run.config_digest != bundle_b.run.config_digest
+    semantic_a = bundle_a.test_case.model_dump(mode="json", exclude={"id", "created_at"})
+    semantic_b = bundle_b.test_case.model_dump(mode="json", exclude={"id", "created_at"})
+    config_changed = (
+        semantic_a != semantic_b
+        or not integrity_a.config_digest_valid
+        or not integrity_b.config_digest_valid
+    )
     if not both_valid:
         summary_note = (
             "Integrity verification failed on one or both runs; affected verdict(s) were "

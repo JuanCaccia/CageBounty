@@ -1,6 +1,6 @@
 # ADR-0011: Phase 8 Authorized Live-Target Seven-Point Security Gate
 
-- **Status:** Accepted & Verified (manual Gate 1–6 CLI validation passed 2026-12-14 + 22 automated Gate 7 tests including TLS SNI/IP pinning)
+- **Status:** Accepted & Verified (Nivel 1 Gates 1–6 + Nivel 2 live public HTTPS `CONFIRMED -> DISPROVEN` via Cloudflare Edge passed 2026-12-14 + 22 automated Gate 7 tests)
 - **Date:** 2026-12-12
 
 ## Context

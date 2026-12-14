@@ -2,7 +2,7 @@
 
 Evidence-first, local-first security research assistant focused on deterministic Broken Access Control / IDOR verification against a bundled local mock target.
 
-> Status: Phases 0–8 complete & verified (273 automated tests passing; **Phases 6, 7 & 8 manually verified end-to-end** — Phase 6 suites across `cookie`/`X-API-Key`/query/`POST`, Phase 7 live local Ollama `qwen2.5:3b` containment, and Phase 8 seven-point live gate including dry-run approval, `--kill-switch-file`, real DNS SSRF blocking on `::1`, and hash-chained `audit-verify`).
+> Status: Phases 0–8 complete & verified (273 automated tests passing; **Phases 6, 7 & 8 manually verified end-to-end**, including Phase 8 **live public HTTPS** validation `CONFIRMED -> DISPROVEN` with DNS public IP pinning, TLS SNI, rate limiting, `--kill-switch-file`, hash-chained `audit-verify`, and zero-secret persistence).
 
 - **Manual de uso detallado (con guía paso a paso contra VAmPI):** [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 - **Architecture Decision Records (ADRs):** [docs/adr/](docs/adr/)

@@ -1,6 +1,6 @@
 # ADR-0010: Phase 7 Offline HAR/Burp Capture Drafting and Isolated Opt-In LLM Advisor
 
-- **Status:** Accepted
+- **Status:** Accepted & Verified (manual Ollama `qwen2.5:3b` E2E disclosure export passed 2026-12-14)
 - **Date:** 2026-12-12
 
 ## Context

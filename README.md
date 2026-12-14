@@ -2,7 +2,7 @@
 
 Evidence-first, local-first security research assistant focused on deterministic Broken Access Control / IDOR verification against a bundled local mock target.
 
-> Status: Phases 0–8 implemented (273 automated tests passing; **Phase 6 manually verified end-to-end** across `cookie`, `X-API-Key`, query params, opt-in `POST` JSON, sequential `run-suite`, SHA-256 `verify`, and zero-secret persistence). Phases 7 & 8 ready for manual validation.
+> Status: Phases 0–8 implemented (273 automated tests passing; **Phases 6 & 7 manually verified end-to-end** — Phase 6 across `cookie`, `X-API-Key`, query params, opt-in `POST` JSON, sequential `run-suite`, SHA-256 `verify`, and zero-secret persistence; Phase 7 against live local Ollama `qwen2.5:3b` via `AiContainmentEngine`). Phase 8 ready for manual validation.
 
 - **Manual de uso detallado (con guía paso a paso contra VAmPI):** [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 - **Architecture Decision Records (ADRs):** [docs/adr/](docs/adr/)

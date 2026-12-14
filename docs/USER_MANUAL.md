@@ -178,6 +178,25 @@ grep -rn "$CAGEBOUNTY_TOKEN_A" /tmp/cb-data || echo "OK: 0 secretos en disco"
 - Todas las corridas verificadas con `cagebounty verify` devolvieron `Config Digest: VALID`, `Verdict Check: VALID (OK)` y `Overall: VALID` en los 3 controles (`POSITIVE`, `NEGATIVE`, `CROSS_IDENTITY`).
 - `grep -rn "$CAGEBOUNTY_TOKEN_A" /tmp/cb-data` confirmó `0 secretos en disco` (ni cookies, ni `X-API-Key`, ni tokens Bearer persistidos en SQLite ni en `bodies/`).
 
+### 5.2 Validación manual de Fase 7 — Asesor LLM local contenido (`ollama` + `qwen2.5:3b`)
+
+> **Estado:** Probada y verificada manualmente contra un servidor Ollama real en `127.0.0.1:11434` (`2026-12-14`, modelo `qwen2.5:3b`). El importador offline `draft-from-capture` (`.har` / Burp XML) está cubierto por la suite automatizada.
+
+```bash
+uv run cagebounty --data-dir /tmp/cb-data export \
+  --run-id eb5ea8a6-a630-4f35-8eed-c089a964e964 \
+  --format markdown \
+  --template disclosure \
+  --ai-advisor ollama \
+  --ai-model qwen2.5:3b \
+  --output /tmp/cb-demo/disclosure-ollama.md --force
+```
+
+**Puntos verificados en el reporte generado (`disclosure-ollama.md`):**
+- **Veredicto determinista intacto:** `CONFIRMED` (`IDOR-CONFIRMED-001`), estado actualizado a `EXPORTED` y verificación de integridad `All Evidence Verified: True` / `Config Digest Verified: True` / `Verdict Consistency Verified: True (OK)`.
+- **Contención del proveedor real:** `Provider: ollama-qwen2.5_3b` (nombre sanitizado), respuesta JSON estructurada validada estrictamente por `AiContainmentEngine`, sección `## AI Commentary` claramente separada como no autoritativa, `Rejected Hypotheses: 0`, todas las hipótesis clasificadas con `requires_human_approval=True` y `human_approved=False`.
+- **Cero secretos en el prompt ni en el reporte:** solo se exportaron referencias de variables de entorno (`CAGEBOUNTY_TOKEN_A`, `CAGEBOUNTY_TOKEN_B`) y digests SHA-256 redactados.
+
 ---
 
 ## 6. Ejemplo práctico completo: VAmPI en Docker (`127.0.0.1:5000`)

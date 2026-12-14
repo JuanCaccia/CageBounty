@@ -197,6 +197,58 @@ uv run cagebounty --data-dir /tmp/cb-data export \
 - **Contención del proveedor real:** `Provider: ollama-qwen2.5_3b` (nombre sanitizado), respuesta JSON estructurada validada estrictamente por `AiContainmentEngine`, sección `## AI Commentary` claramente separada como no autoritativa, `Rejected Hypotheses: 0`, todas las hipótesis clasificadas con `requires_human_approval=True` y `human_approved=False`.
 - **Cero secretos en el prompt ni en el reporte:** solo se exportaron referencias de variables de entorno (`CAGEBOUNTY_TOKEN_A`, `CAGEBOUNTY_TOKEN_B`) y digests SHA-256 redactados.
 
+### 5.3 Validación manual de Fase 8 — Gate de 7 puntos (`run-live`, kill-switch, anti-SSRF y `audit-verify`)
+
+> **Estado:** Probada y verificada manualmente de punta a punta en Nivel 1 (`2026-12-14`: dry-run sin red, rechazo de aprobación inválida, detención inmediata por `--kill-switch-file`, bloqueo anti-SSRF con DNS real `localtest.me -> ::1`, `audit-verify` `VALID` sobre 12 entradas encadenadas y `0` secretos en disco; transporte HTTPS real con TLS + SNI + IP pinning verificado en los 22 tests de `tests/security/test_phase8_live_gate.py`).
+
+```bash
+export CAGEBOUNTY_TOKEN_A="synth-live-alpha-0001"
+export CAGEBOUNTY_TOKEN_B="synth-live-bravo-0002"
+mkdir -p /tmp/cb-p8
+
+# 1. Crear política de programa (localtest.me resuelve DNS real a loopback para validar Gate 3)
+uv run cagebounty init-program-policy \
+  --output /tmp/cb-p8/policy.json \
+  --program-name "Gate 8 Local Validation" \
+  --program-url "https://security.example.com/bounty" \
+  --researcher-handle "juancaccia" \
+  --in-scope-origin "https://localtest.me" \
+  --in-scope-path-prefix "/api/v1/" \
+  --out-of-scope-path-prefix "/api/v1/admin" \
+  --max-requests-per-minute 10 --force
+
+# 2. Capturar Plan Digest determinista del dry-run (0 tráfico de red)
+PLAN_DIGEST=$(uv run cagebounty --data-dir /tmp/cb-live run-live \
+  --config /tmp/cb-p8/live-case.json \
+  --program-policy /tmp/cb-p8/policy.json \
+  | awk '/^Plan Digest/{print $4}')
+
+# 3. Gate 6: Kill-switch -> FAILED / UNRESOLVED (IDOR-UNRESOLVED-EMERGENCY-STOP)
+touch /tmp/cb-p8/STOP_NOW
+uv run cagebounty --data-dir /tmp/cb-live run-live \
+  --config /tmp/cb-p8/live-case.json \
+  --program-policy /tmp/cb-p8/policy.json \
+  --execute --approve-plan "$PLAN_DIGEST" \
+  --kill-switch-file /tmp/cb-p8/STOP_NOW
+
+# 4. Gate 3: Anti-SSRF DNS -> REJECTED_BY_POLICY (localtest.me devolvió IP prohibida ::1)
+rm -f /tmp/cb-p8/STOP_NOW
+uv run cagebounty --data-dir /tmp/cb-live run-live \
+  --config /tmp/cb-p8/live-case.json \
+  --program-policy /tmp/cb-p8/policy.json \
+  --execute --approve-plan "$PLAN_DIGEST"
+
+# 5. Gate 6: Integridad encadenada del audit log + 0 secretos en disco
+uv run cagebounty --data-dir /tmp/cb-live audit-verify
+grep -rn "$CAGEBOUNTY_TOKEN_A" /tmp/cb-live || echo "OK: 0 secretos en disco"
+```
+
+**Resultados verificados:**
+- **Dry-run y aprobación SHA-256:** `Plan Digest` estable entre ejecuciones; `--execute` con digest inválido rechazado con `exit 2`.
+- **Emergency stop (`--kill-switch-file`):** `State: FAILED`, `Verdict: UNRESOLVED`, `Rule ID: IDOR-UNRESOLVED-EMERGENCY-STOP`, `Failure note: kill_switch_file_present:/tmp/cb-p8/STOP_NOW` (0 requests enviados).
+- **Anti-SSRF / DNS validation:** `State: REJECTED_BY_POLICY`, `Verdict: UNRESOLVED`, `Rule ID: IDOR-UNRESOLVED-POLICY-REJECTED`, `Failure note: DNS resolution for 'localtest.me' returned non-public/forbidden IP '::1'`.
+- **Audit log encadenado y redacción:** `audit-verify` -> `Entries: 12`, `Integrity: VALID (ok)` y `OK: 0 secretos en disco`.
+
 ---
 
 ## 6. Ejemplo práctico completo: VAmPI en Docker (`127.0.0.1:5000`)

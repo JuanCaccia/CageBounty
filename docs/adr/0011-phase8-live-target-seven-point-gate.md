@@ -1,6 +1,6 @@
 # ADR-0011: Phase 8 Authorized Live-Target Seven-Point Security Gate
 
-- **Status:** Accepted
+- **Status:** Accepted & Verified (manual Gate 1–6 CLI validation passed 2026-12-14 + 22 automated Gate 7 tests including TLS SNI/IP pinning)
 - **Date:** 2026-12-12
 
 ## Context

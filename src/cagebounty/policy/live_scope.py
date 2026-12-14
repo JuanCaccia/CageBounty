@@ -408,6 +408,14 @@ class LiveScopePolicy:
         self._allowed_query_template = validated_query
         self._allow_request_body = test_case.allow_request_body
         self._max_request_body_bytes = MAX_REQUEST_BODY_BYTES
+        declared_cookies = (
+            test_case.auth_profile.declared_cookie_names
+            if hasattr(test_case.auth_profile, "declared_cookie_names")
+            else ()
+        )
+        self._allowed_cookie_names: frozenset[str] | None = (
+            frozenset(declared_cookies) if declared_cookies else None
+        )
         self._dns_resolver = _default_dns_resolver if dns_resolver is None else dns_resolver
         self._clock = time.monotonic if clock is None else clock
         self._sleeper = time.sleep if sleeper is None else sleeper
@@ -560,7 +568,10 @@ class LiveScopePolicy:
         for req_k, req_v in self._program_policy.required_headers.items():
             if req_k.lower() not in existing_lower:
                 merged_headers[req_k] = req_v
-        frozen_headers = _validate_and_freeze_headers(merged_headers)
+        frozen_headers = _validate_and_freeze_headers(
+            merged_headers,
+            allowed_cookie_names=self._allowed_cookie_names,
+        )
 
         if method == "POST":
             ct_values = [val for name, val in frozen_headers if name.lower() == "content-type"]

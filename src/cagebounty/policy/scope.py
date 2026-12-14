@@ -23,6 +23,8 @@ _STRICT_LOCAL_URL_RE = re.compile(
 _RESOURCE_ID_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
 _SINGLE_AUTH_COOKIE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}=[^\s;,]{4,}$")
+_COOKIE_PAIR_RE = re.compile(r"^([A-Za-z0-9_.-]{1,64})=([^\s;,]{1,512})$")
+_MAX_COOKIE_PAIRS = 16
 _FORBIDDEN_REQUEST_HEADERS = frozenset(
     {
         "host",
@@ -168,8 +170,35 @@ def _validate_post_json_body(body: object, *, max_bytes: int) -> bytes:
     return body
 
 
+def _validate_cookie_header(
+    raw_value: str,
+    allowed_cookie_names: frozenset[str] | None,
+) -> None:
+    if allowed_cookie_names is None:
+        if _SINGLE_AUTH_COOKIE_RE.fullmatch(raw_value) is None:
+            raise PolicyViolation("Cookie header must be a single 'name=value' auth cookie")
+        return
+
+    parts = raw_value.split("; ")
+    if not parts or len(parts) > _MAX_COOKIE_PAIRS:
+        raise PolicyViolation("Cookie header contains invalid number of cookie pairs")
+    seen_names: set[str] = set()
+    for part in parts:
+        match = _COOKIE_PAIR_RE.fullmatch(part)
+        if match is None:
+            raise PolicyViolation("Malformed cookie pair in Cookie header")
+        c_name = match.group(1)
+        if c_name in seen_names:
+            raise PolicyViolation(f"Duplicate cookie name in Cookie header: {c_name!r}")
+        if c_name not in allowed_cookie_names:
+            raise PolicyViolation(f"Undeclared cookie {c_name!r} is not permitted by policy")
+        seen_names.add(c_name)
+
+
 def _validate_and_freeze_headers(
     headers: Mapping[str, str],
+    *,
+    allowed_cookie_names: frozenset[str] | None = None,
 ) -> tuple[tuple[str, str], ...]:
     if not isinstance(headers, Mapping):
         raise PolicyViolation("Request headers must be a mapping")
@@ -190,8 +219,8 @@ def _validate_and_freeze_headers(
             raise PolicyViolation(
                 f"Forbidden control or non-ASCII characters in header {raw_name!r}"
             )
-        if lower_name == "cookie" and _SINGLE_AUTH_COOKIE_RE.fullmatch(raw_value) is None:
-            raise PolicyViolation("Cookie header must be a single 'name=value' auth cookie")
+        if lower_name == "cookie":
+            _validate_cookie_header(raw_value, allowed_cookie_names)
         frozen.append((raw_name, raw_value))
     return tuple(frozen)
 
@@ -208,6 +237,7 @@ class ScopePolicy:
         allowed_query_template: Mapping[str, str] | None = None,
         allow_request_body: bool = False,
         max_request_body_bytes: int = MAX_REQUEST_BODY_BYTES,
+        allowed_cookie_names: tuple[str, ...] | None = None,
     ) -> None:
         if (
             isinstance(authorized_port, bool)
@@ -251,6 +281,9 @@ class ScopePolicy:
         self._allowed_query_template = validated_query
         self._allow_request_body = allow_request_body
         self._max_request_body_bytes = max_request_body_bytes
+        self._allowed_cookie_names: frozenset[str] | None = (
+            frozenset(allowed_cookie_names) if allowed_cookie_names else None
+        )
         self._token = object()
 
     @classmethod
@@ -274,12 +307,18 @@ class ScopePolicy:
                 f"TestCase port {test_case.target_port} does not match "
                 f"authorized mock target port {authorized_mock_port!r}"
             )
+        declared_cookies = (
+            test_case.auth_profile.declared_cookie_names
+            if hasattr(test_case.auth_profile, "declared_cookie_names")
+            else ()
+        )
         return cls(
             authorized_port=authorized_mock_port,
             allowed_paths=test_case.allowed_paths,
             allowed_methods=test_case.allowed_methods,
             allowed_query_template=test_case.query_template,
             allow_request_body=test_case.allow_request_body,
+            allowed_cookie_names=declared_cookies or None,
         )
 
     @property
@@ -387,7 +426,10 @@ class ScopePolicy:
         if not _match_query_template(self._allowed_query_template, query):
             raise PolicyViolation(f"Query {query!r} does not match authorized query_template")
 
-        frozen_headers = _validate_and_freeze_headers(intent.headers)
+        frozen_headers = _validate_and_freeze_headers(
+            intent.headers,
+            allowed_cookie_names=self._allowed_cookie_names,
+        )
         if method == "POST":
             ct_values = [val for name, val in frozen_headers if name.lower() == "content-type"]
             if len(ct_values) != 1 or ct_values[0].split(";", 1)[0].strip().lower() != (

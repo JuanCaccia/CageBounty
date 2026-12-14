@@ -26,6 +26,7 @@ _LOOPBACK_HOST = "127.0.0.1"
 _RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _RESOURCE_PATH_RE = re.compile(r"^/api/v1/resources/([A-Za-z0-9_-]{1,64})$")
 _RESOURCE_LIST_PATH_RE = re.compile(r"^/api/v1/resources-list/([A-Za-z0-9_-]{1,64})$")
+_ROOT_ARRAY_PATH_RE = re.compile(r"^/api/v1/root-array/([A-Za-z0-9_-]{1,64})$")
 _TEXT_RESOURCE_PATH_RE = re.compile(r"^/api/v1/text-resources/([A-Za-z0-9_-]{1,64})$")
 _MIN_TOKEN_LEN = 4
 
@@ -75,6 +76,11 @@ class MockTargetConfig:
     auth_scheme: AuthScheme = "bearer"
     auth_header_name: str | None = None
     auth_cookie_name: str | None = None
+    required_extra_headers: tuple[tuple[str, str], ...] = ()
+    required_cookies: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    required_csrf_header: str | None = None
+    required_csrf_token: str | None = field(default=None, repr=False)
+    problem_json_errors: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -182,12 +188,13 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
     def _send_json(
         self,
         status: int,
-        payload: dict[str, Any],
+        payload: dict[str, Any] | list[Any],
         *,
+        content_type: str = "application/json; charset=utf-8",
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-        self._send_bytes(status, raw, extra_headers=extra_headers)
+        self._send_bytes(status, raw, content_type=content_type, extra_headers=extra_headers)
 
     def _send_text(
         self,
@@ -203,6 +210,18 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
             extra_headers=extra_headers,
         )
 
+    def _parse_cookies(self) -> dict[str, str]:
+        raw_cookie = self.headers.get("Cookie")
+        if not raw_cookie:
+            return {}
+        cookies: dict[str, str] = {}
+        for part in raw_cookie.split(";"):
+            cleaned = part.strip()
+            if "=" in cleaned:
+                c_name, c_val = cleaned.split("=", 1)
+                cookies[c_name.strip()] = c_val.strip()
+        return cookies
+
     def _match_token(self, token: str | None, config: MockTargetConfig) -> str | None:
         if not token:
             return None
@@ -213,24 +232,43 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
         return None
 
     def _authenticate(self, config: MockTargetConfig) -> str | None:
+        identity: str | None = None
         if config.auth_scheme == "bearer":
             auth_header = self.headers.get("Authorization")
-            if not auth_header or not auth_header.startswith("Bearer "):
-                return None
-            return self._match_token(auth_header[len("Bearer ") :], config)
-        if config.auth_scheme == "header":
+            if auth_header and auth_header.startswith("Bearer "):
+                identity = self._match_token(auth_header[len("Bearer ") :], config)
+        elif config.auth_scheme == "header":
             assert config.auth_header_name is not None
-            return self._match_token(self.headers.get(config.auth_header_name), config)
-        assert config.auth_cookie_name is not None
-        raw_cookie = self.headers.get("Cookie")
-        if not raw_cookie:
+            identity = self._match_token(self.headers.get(config.auth_header_name), config)
+        else:
+            assert config.auth_cookie_name is not None
+            cookies = self._parse_cookies()
+            identity = self._match_token(cookies.get(config.auth_cookie_name), config)
+
+        if identity is None:
             return None
-        prefix = f"{config.auth_cookie_name}="
-        for part in raw_cookie.split(";"):
-            cleaned = part.strip()
-            if cleaned.startswith(prefix):
-                return self._match_token(cleaned[len(prefix) :], config)
-        return None
+
+        # Verify optional required extra headers, auxiliary cookies, and CSRF token
+        for req_hdr, req_val in config.required_extra_headers:
+            actual = self.headers.get(req_hdr)
+            if actual is None or actual != req_val:
+                return None
+
+        if config.required_cookies:
+            cookies = self._parse_cookies()
+            for req_c_name, req_c_val in config.required_cookies:
+                actual_c = cookies.get(req_c_name)
+                if actual_c is None or not hmac.compare_digest(actual_c, req_c_val):
+                    return None
+
+        if config.required_csrf_header is not None and config.required_csrf_token is not None:
+            actual_csrf = self.headers.get(config.required_csrf_header)
+            if actual_csrf is None or not hmac.compare_digest(
+                actual_csrf, config.required_csrf_token
+            ):
+                return None
+
+        return identity
 
     def _handle_cross_identity_fault(self, config: MockTargetConfig) -> bool:
         fault = config.fault_mode
@@ -351,12 +389,19 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
             config.resource_a_id: ("identity_a", config.marker_a),
             config.resource_b_id: ("identity_b", config.marker_b),
         }
+        err_ct = (
+            "application/problem+json; charset=utf-8"
+            if config.problem_json_errors
+            else "application/json; charset=utf-8"
+        )
         entry = resources.get(resource_id)
         if entry is None:
             if format_kind == "text":
                 self._send_text(404, "not_found")
+            elif format_kind == "root_array":
+                self._send_json(200, [])
             else:
-                self._send_json(404, {"error": "not_found"})
+                self._send_json(404, {"error": "not_found"}, content_type=err_ct)
             return
 
         owner, marker = entry
@@ -367,8 +412,10 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
         if is_cross_identity and config.mode is MockMode.SECURE:
             if format_kind == "text":
                 self._send_text(403, "forbidden")
+            elif format_kind == "root_array":
+                self._send_json(200, [])
             else:
-                self._send_json(403, {"error": "forbidden"})
+                self._send_json(403, {"error": "forbidden"}, content_type=err_ct)
             return
 
         extra_headers: dict[str, str] | None = None
@@ -379,6 +426,20 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
             self._send_text(
                 200,
                 f"id={resource_id}\nowner={owner}\nmarker={marker}\n",
+                extra_headers=extra_headers,
+            )
+            return
+
+        if format_kind == "root_array":
+            self._send_json(
+                200,
+                [
+                    {
+                        "id": resource_id,
+                        "owner": owner,
+                        "marker": marker,
+                    }
+                ],
                 extra_headers=extra_headers,
             )
             return
@@ -437,10 +498,15 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
                     resource_id = list_match.group(1)
                     format_kind = "list"
                 else:
-                    text_match = _TEXT_RESOURCE_PATH_RE.fullmatch(parsed.path)
-                    if text_match is not None:
-                        resource_id = text_match.group(1)
-                        format_kind = "text"
+                    root_arr_match = _ROOT_ARRAY_PATH_RE.fullmatch(parsed.path)
+                    if root_arr_match is not None:
+                        resource_id = root_arr_match.group(1)
+                        format_kind = "root_array"
+                    else:
+                        text_match = _TEXT_RESOURCE_PATH_RE.fullmatch(parsed.path)
+                        if text_match is not None:
+                            resource_id = text_match.group(1)
+                            format_kind = "text"
 
         if resource_id is None:
             self._send_json(404, {"error": "not_found"})

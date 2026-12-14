@@ -29,6 +29,11 @@ MAX_REQUEST_BODY_BYTES = 16 * 1024  # 16 KiB hard bound on opt-in POST JSON bodi
 _MAX_QUERY_PARAMS = 16
 _MAX_BODY_DEPTH = 8
 _MAX_BODY_NODES = 64
+_MAX_EXTRA_HEADERS = 16
+_MAX_EXTRA_HEADER_VALUE_CHARS = 512
+_MAX_EXTRA_COOKIES = 16
+_MAX_ERROR_CONTENT_TYPES = 8
+_SAFE_STATIC_COOKIE_VALUE_RE = re.compile(r"^[A-Za-z0-9._~:/+-]{1,128}$")
 
 # Headers forbidden as custom auth headers (routing/smuggling + always-unredacted safe headers).
 _FORBIDDEN_AUTH_HEADER_NAMES = frozenset(
@@ -43,6 +48,7 @@ _FORBIDDEN_AUTH_HEADER_NAMES = frozenset(
         "host",
         "keep-alive",
         "proxy-authorization",
+        "set-cookie",
         "te",
         "trailer",
         "transfer-encoding",
@@ -52,6 +58,39 @@ _FORBIDDEN_AUTH_HEADER_NAMES = frozenset(
         "x-http-method-override",
         "x-method-override",
     }
+)
+
+# Headers forbidden in non-secret extra_headers (must use AuthProfile / runtime env refs).
+_FORBIDDEN_EXTRA_HEADER_NAMES = _FORBIDDEN_AUTH_HEADER_NAMES | frozenset(
+    {
+        "api-key",
+        "apikey",
+        "authorization",
+        "csrf-token",
+        "x-access-token",
+        "x-api-key",
+        "x-auth-token",
+        "x-csrf-token",
+        "x-session-id",
+        "x-session-token",
+        "x-xsrf-token",
+    }
+)
+
+# Cookie name substrings that must never be stored in static_cookies (use runtime cookie_refs).
+_SENSITIVE_COOKIE_NAME_HINTS = (
+    "session",
+    "sid",
+    "token",
+    "jwt",
+    "auth",
+    "csrf",
+    "xsrf",
+    "secret",
+    "apikey",
+    "api_key",
+    "pass",
+    "cred",
 )
 
 HttpMethod = Literal["GET", "POST"]
@@ -231,14 +270,105 @@ def _validate_json_path_segments(raw: Any, *, allow_none: bool) -> Any:
     return tuple(result)
 
 
+def validate_extra_headers(raw_headers: Mapping[str, str]) -> dict[str, str]:
+    """Validate non-secret auxiliary request headers (rejects hop-by-hop and auth headers)."""
+    if not isinstance(raw_headers, Mapping):
+        raise ValueError("extra_headers must be an object mapping header names to string values")
+    if len(raw_headers) > _MAX_EXTRA_HEADERS:
+        raise ValueError(f"extra_headers exceeds maximum of {_MAX_EXTRA_HEADERS} headers")
+    cleaned: dict[str, str] = {}
+    seen_lower: set[str] = set()
+    for raw_name, raw_val in raw_headers.items():
+        if not isinstance(raw_name, str) or not isinstance(raw_val, str):
+            raise ValueError("extra_headers names and values must be strings")
+        name = raw_name.strip()
+        val = raw_val.strip()
+        if not _SAFE_HEADER_NAME_RE.fullmatch(name):
+            raise ValueError(f"Invalid extra_headers name: {raw_name!r}")
+        lower = name.lower()
+        if lower in seen_lower:
+            raise ValueError(f"Duplicate header name in extra_headers: {name!r}")
+        seen_lower.add(lower)
+        if lower in _FORBIDDEN_EXTRA_HEADER_NAMES:
+            raise ValueError(
+                f"Header {name!r} is forbidden in non-secret extra_headers "
+                "(use AuthProfile runtime references for credentials/CSRF/cookies)"
+            )
+        if not val or len(val) > _MAX_EXTRA_HEADER_VALUE_CHARS:
+            raise ValueError(
+                f"extra_headers value for {name!r} must be 1..{_MAX_EXTRA_HEADER_VALUE_CHARS} chars"
+            )
+        if any(ord(ch) < 32 or ord(ch) >= 127 for ch in val) or _MARKER_UNSAFE_RE.search(val):
+            raise ValueError(f"extra_headers value for {name!r} contains forbidden characters")
+        if _MARKER_AUTH_PREFIX_RE.match(val) is not None:
+            raise ValueError(
+                f"extra_headers value for {name!r} must not embed authorization credentials"
+            )
+        cleaned[name] = val
+    return dict(sorted(cleaned.items()))
+
+
 class AuthProfile(BaseModel):
-    """Runtime-only authentication header/cookie shape (never stores credentials)."""
+    """Runtime-only authentication header/cookie/CSRF shape (never stores credentials)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     scheme: AuthScheme = "bearer"
     header_name: str | None = None
     cookie_name: str | None = None
+    extra_cookie_refs: dict[str, str] = Field(default_factory=dict)
+    static_cookies: dict[str, str] = Field(default_factory=dict)
+    csrf_header_name: str | None = None
+    csrf_token_ref: str | None = None
+
+    @property
+    def declared_cookie_names(self) -> tuple[str, ...]:
+        """Sorted unique cookie names explicitly authorized by this AuthProfile."""
+        names: set[str] = set()
+        if self.cookie_name is not None:
+            names.add(self.cookie_name)
+        names.update(self.extra_cookie_refs.keys())
+        names.update(self.static_cookies.keys())
+        return tuple(sorted(names))
+
+    @field_validator("extra_cookie_refs")
+    @classmethod
+    def _check_extra_cookie_refs(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > _MAX_EXTRA_COOKIES:
+            raise ValueError(f"extra_cookie_refs exceeds maximum of {_MAX_EXTRA_COOKIES} cookies")
+        cleaned: dict[str, str] = {}
+        for raw_name, raw_env in value.items():
+            if not _SAFE_COOKIE_NAME_RE.fullmatch(raw_name):
+                raise ValueError(f"Invalid cookie name in extra_cookie_refs: {raw_name!r}")
+            if not _ENV_REF_RE.fullmatch(raw_env):
+                raise ValueError(
+                    f"extra_cookie_refs[{raw_name!r}] must be an uppercase env var identifier, "
+                    "never a raw cookie value"
+                )
+            cleaned[raw_name] = raw_env
+        return dict(sorted(cleaned.items()))
+
+    @field_validator("static_cookies")
+    @classmethod
+    def _check_static_cookies(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > _MAX_EXTRA_COOKIES:
+            raise ValueError(f"static_cookies exceeds maximum of {_MAX_EXTRA_COOKIES} cookies")
+        cleaned: dict[str, str] = {}
+        for raw_name, raw_val in value.items():
+            if not _SAFE_COOKIE_NAME_RE.fullmatch(raw_name):
+                raise ValueError(f"Invalid cookie name in static_cookies: {raw_name!r}")
+            lower_name = raw_name.lower()
+            if any(hint in lower_name for hint in _SENSITIVE_COOKIE_NAME_HINTS):
+                raise ValueError(
+                    f"Sensitive cookie {raw_name!r} must not be stored in static_cookies; "
+                    "use cookie_name or extra_cookie_refs with a runtime env var"
+                )
+            if not _SAFE_STATIC_COOKIE_VALUE_RE.fullmatch(raw_val):
+                raise ValueError(f"Invalid static_cookies value for {raw_name!r}")
+            if _MARKER_AUTH_PREFIX_RE.match(raw_val) is not None:
+                raise ValueError(f"static_cookies[{raw_name!r}] must not contain credentials")
+            cleaned[raw_name] = raw_val
+        return dict(sorted(cleaned.items()))
 
     @model_validator(mode="after")
     def _check_scheme_fields(self) -> AuthProfile:
@@ -265,6 +395,45 @@ class AuthProfile(BaseModel):
                 )
             if not _SAFE_COOKIE_NAME_RE.fullmatch(self.cookie_name):
                 raise ValueError(f"Invalid auth cookie_name: {self.cookie_name!r}")
+
+        # Cookie name collisions across primary cookie, extra_cookie_refs, and static_cookies
+        if self.cookie_name is not None:
+            if self.cookie_name in self.extra_cookie_refs:
+                raise ValueError(
+                    f"Cookie {self.cookie_name!r} must not appear in both cookie_name and "
+                    "extra_cookie_refs"
+                )
+            if self.cookie_name in self.static_cookies:
+                raise ValueError(
+                    f"Cookie {self.cookie_name!r} must not appear in both cookie_name and "
+                    "static_cookies"
+                )
+        overlap = set(self.extra_cookie_refs) & set(self.static_cookies)
+        if overlap:
+            raise ValueError(
+                f"Cookies cannot appear in both extra_cookie_refs and static_cookies: "
+                f"{sorted(overlap)!r}"
+            )
+        if len(self.declared_cookie_names) > _MAX_EXTRA_COOKIES:
+            raise ValueError(f"Total declared cookies exceeds maximum of {_MAX_EXTRA_COOKIES}")
+
+        # CSRF header + runtime token ref pair
+        if (self.csrf_header_name is None) != (self.csrf_token_ref is None):
+            raise ValueError("csrf_header_name and csrf_token_ref must be set together")
+        if self.csrf_header_name is not None and self.csrf_token_ref is not None:
+            if not _SAFE_HEADER_NAME_RE.fullmatch(self.csrf_header_name):
+                raise ValueError(f"Invalid csrf_header_name: {self.csrf_header_name!r}")
+            lower_csrf = self.csrf_header_name.lower()
+            if lower_csrf in _FORBIDDEN_AUTH_HEADER_NAMES or lower_csrf == "authorization":
+                raise ValueError(
+                    f"Header {self.csrf_header_name!r} is forbidden as csrf_header_name"
+                )
+            if self.header_name is not None and lower_csrf == self.header_name.lower():
+                raise ValueError("csrf_header_name must not collide with auth header_name")
+            if not _ENV_REF_RE.fullmatch(self.csrf_token_ref):
+                raise ValueError(
+                    "csrf_token_ref must be an uppercase env var identifier, never a raw token"
+                )
         return self
 
 
@@ -281,8 +450,13 @@ class FixtureContract(BaseModel):
     disproven_expected_statuses: tuple[int, ...] = (403, 404)
     negative_empty_json_path: tuple[JsonPathSegment, ...] | None = None
     disproven_empty_json_path: tuple[JsonPathSegment, ...] | None = None
+    negative_empty_root_array: bool = False
+    disproven_empty_root_array: bool = False
+    array_lookup_path: tuple[JsonPathSegment, ...] | None = None
+    array_lookup_id_field: str | None = None
     cross_identity_confirmed_status: int = Field(default=200, ge=200, le=299)
     expected_content_type_prefix: str = "application/json"
+    error_content_type_prefixes: tuple[str, ...] | None = None
     max_response_bytes: int = Field(default=65536, ge=1024, le=1048576)
 
     @field_validator("marker_json_path", mode="before")
@@ -294,11 +468,26 @@ class FixtureContract(BaseModel):
         "resource_id_json_path",
         "negative_empty_json_path",
         "disproven_empty_json_path",
+        "array_lookup_path",
         mode="before",
     )
     @classmethod
     def _check_optional_json_paths(cls, value: Any) -> Any:
         return _validate_json_path_segments(value, allow_none=True)
+
+    @field_validator("array_lookup_id_field")
+    @classmethod
+    def _check_array_lookup_id_field(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if (
+            not value
+            or value != value.strip()
+            or len(value) > 64
+            or _MARKER_UNSAFE_RE.search(value) is not None
+        ):
+            raise ValueError("array_lookup_id_field must be a safe 1..64 char field name")
+        return value
 
     @field_validator("negative_expected_statuses", "disproven_expected_statuses")
     @classmethod
@@ -317,16 +506,40 @@ class FixtureContract(BaseModel):
             raise ValueError("expected_content_type_prefix must be a valid MIME prefix")
         return cleaned
 
+    @field_validator("error_content_type_prefixes")
+    @classmethod
+    def _check_error_content_types(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        if not value or len(value) > _MAX_ERROR_CONTENT_TYPES:
+            raise ValueError(
+                f"error_content_type_prefixes must have 1..{_MAX_ERROR_CONTENT_TYPES} MIME prefixes"
+            )
+        cleaned: list[str] = []
+        for item in value:
+            norm = item.strip().lower()
+            if not norm or "/" not in norm or _MARKER_UNSAFE_RE.search(norm) is not None:
+                raise ValueError(f"Invalid MIME prefix in error_content_type_prefixes: {item!r}")
+            if norm not in cleaned:
+                cleaned.append(norm)
+        return tuple(cleaned)
+
     @model_validator(mode="after")
     def _check_empty_path_mode_compatibility(self) -> FixtureContract:
         if self.response_mode != "json_path" and (
             self.negative_empty_json_path is not None
             or self.disproven_empty_json_path is not None
+            or self.negative_empty_root_array
+            or self.disproven_empty_root_array
+            or self.array_lookup_id_field is not None
+            or self.array_lookup_path is not None
         ):
             raise ValueError(
-                "negative_empty_json_path / disproven_empty_json_path require "
+                "JSON empty-path, empty-root-array, and array-lookup contract options require "
                 "response_mode='json_path'"
             )
+        if self.array_lookup_path is not None and self.array_lookup_id_field is None:
+            raise ValueError("array_lookup_path requires array_lookup_id_field")
         return self
 
 
@@ -387,6 +600,7 @@ class TestCase(BaseModel):
     marker_a: str = Field(min_length=8, max_length=256)
     marker_b: str = Field(min_length=8, max_length=256)
     auth_profile: AuthProfile = Field(default_factory=AuthProfile)
+    extra_headers: dict[str, str] = Field(default_factory=dict)
     query_template: dict[str, str] | None = None
     allow_request_body: bool = False
     request_body_template: dict[str, Any] | None = None
@@ -436,6 +650,13 @@ class TestCase(BaseModel):
     @classmethod
     def _check_resource_path_template(cls, value: str) -> str:
         return validate_path_template(value)
+
+    @field_validator("extra_headers")
+    @classmethod
+    def _check_extra_headers(cls, value: dict[str, str]) -> dict[str, str]:
+        if not value:
+            return {}
+        return validate_extra_headers(value)
 
     @field_validator("query_template")
     @classmethod
@@ -507,6 +728,32 @@ class TestCase(BaseModel):
         if self.marker_a == self.marker_b:
             raise ValueError("marker_a and marker_b must be distinct")
 
+        # Prevent extra_headers from colliding with auth_profile headers
+        extra_lower = {k.lower() for k in self.extra_headers}
+        if (
+            self.auth_profile.header_name is not None
+            and self.auth_profile.header_name.lower() in extra_lower
+        ):
+            raise ValueError("extra_headers must not collide with auth_profile.header_name")
+        if (
+            self.auth_profile.csrf_header_name is not None
+            and self.auth_profile.csrf_header_name.lower() in extra_lower
+        ):
+            raise ValueError("extra_headers must not collide with auth_profile.csrf_header_name")
+
+        # Prevent primary identity refs from being reused as CSRF or auxiliary cookie refs
+        primary_refs = {self.identity_a_ref, self.identity_b_ref}
+        if self.auth_profile.csrf_token_ref in primary_refs:
+            raise ValueError(
+                "auth_profile.csrf_token_ref must be distinct from identity_a_ref/identity_b_ref"
+            )
+        for c_name, c_env in self.auth_profile.extra_cookie_refs.items():
+            if c_env in primary_refs:
+                raise ValueError(
+                    f"auth_profile.extra_cookie_refs[{c_name!r}] must be distinct from "
+                    "identity_a_ref/identity_b_ref"
+                )
+
         unique_methods = set(self.allowed_methods)
         if len(unique_methods) != 1:
             raise ValueError("TestCase allowed_methods must declare a single deterministic method")
@@ -536,6 +783,8 @@ class TestCase(BaseModel):
                 raise ValueError("resource_path_template must include '{resource_id}'")
             if self.auth_profile != AuthProfile():
                 raise ValueError("auth_profile requires schema_version=2")
+            if self.extra_headers:
+                raise ValueError("extra_headers requires schema_version=2")
             if self.query_template is not None:
                 raise ValueError("query_template requires schema_version=2")
             if self.allow_request_body or self.request_body_template is not None:
@@ -545,9 +794,14 @@ class TestCase(BaseModel):
             if (
                 self.fixture_contract.negative_empty_json_path is not None
                 or self.fixture_contract.disproven_empty_json_path is not None
+                or self.fixture_contract.negative_empty_root_array
+                or self.fixture_contract.disproven_empty_root_array
+                or self.fixture_contract.error_content_type_prefixes is not None
+                or self.fixture_contract.array_lookup_id_field is not None
+                or self.fixture_contract.array_lookup_path is not None
             ):
                 raise ValueError(
-                    "negative_empty_json_path / disproven_empty_json_path require schema_version=2"
+                    "Extended FixtureContract options require schema_version=2"
                 )
             if any(isinstance(seg, int) for seg in self.fixture_contract.marker_json_path) or (
                 self.fixture_contract.resource_id_json_path is not None

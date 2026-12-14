@@ -27,6 +27,9 @@ from cagebounty.authoring.capture_import import (
 from cagebounty.config.authoring import (
     build_test_case_template,
     parse_body_template_json,
+    parse_content_types,
+    parse_header_entries,
+    parse_key_value_pairs,
     parse_query_params,
     parse_status_codes,
 )
@@ -324,6 +327,77 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Opt-in dot-separated JSON path that must explicitly be null/[]/{} on HTTP 2xx "
             "cross-identity denial responses (e.g. data.order)."
+        ),
+    )
+    p_init.add_argument(
+        "--extra-header",
+        action="append",
+        default=None,
+        help=(
+            "Repeatable non-secret auxiliary header 'Name: Value' "
+            "(e.g. 'X-Tenant-ID: acme'; auth/CSRF/hop-by-hop headers forbidden)."
+        ),
+    )
+    p_init.add_argument(
+        "--extra-cookie-ref",
+        action="append",
+        default=None,
+        help=(
+            "Repeatable runtime-only auxiliary cookie reference 'cookie_name=ENV_VAR' "
+            "(never raw values)."
+        ),
+    )
+    p_init.add_argument(
+        "--static-cookie",
+        action="append",
+        default=None,
+        help=(
+            "Repeatable non-secret UI/locale cookie 'name=value' "
+            "(e.g. 'language=en'; sensitive cookie names forbidden)."
+        ),
+    )
+    p_init.add_argument(
+        "--csrf-header",
+        default=None,
+        help="Runtime-redacted CSRF header name (e.g. X-CSRF-Token; requires --csrf-token-ref).",
+    )
+    p_init.add_argument(
+        "--csrf-token-ref",
+        default=None,
+        help="Environment variable name holding the runtime CSRF token (requires --csrf-header).",
+    )
+    p_init.add_argument(
+        "--error-content-types",
+        default=None,
+        help=(
+            "Comma-separated MIME prefixes accepted on HTTP 4xx negative/denial responses "
+            "(e.g. 'application/problem+json,text/plain')."
+        ),
+    )
+    p_init.add_argument(
+        "--negative-empty-root-array",
+        action="store_true",
+        help="Opt-in: accept HTTP 2xx root JSON '[]' as a valid soft-404 negative control.",
+    )
+    p_init.add_argument(
+        "--disproven-empty-root-array",
+        action="store_true",
+        help="Opt-in: accept HTTP 2xx root JSON '[]' without marker_b as DISPROVEN.",
+    )
+    p_init.add_argument(
+        "--array-lookup-path",
+        default=None,
+        help=(
+            "Optional dot-separated path to a JSON array for order-independent item lookup "
+            "(omit for root array; requires --array-lookup-id-field)."
+        ),
+    )
+    p_init.add_argument(
+        "--array-lookup-id-field",
+        default=None,
+        help=(
+            "Optional object field name used to locate the unique matching element by "
+            "{resource_id} inside a JSON array."
         ),
     )
     p_init.add_argument(
@@ -671,6 +745,24 @@ def _cmd_init(args: argparse.Namespace) -> int:
             if args.disproven_statuses is not None
             else (403, 404)
         )
+        extra_headers = (
+            parse_header_entries(args.extra_header) if args.extra_header else None
+        )
+        extra_cookie_refs = (
+            parse_key_value_pairs(args.extra_cookie_ref, label="extra cookie ref")
+            if args.extra_cookie_ref
+            else None
+        )
+        static_cookies = (
+            parse_key_value_pairs(args.static_cookie, label="static cookie")
+            if args.static_cookie
+            else None
+        )
+        error_content_types = (
+            parse_content_types(args.error_content_types)
+            if args.error_content_types is not None
+            else None
+        )
         template = build_test_case_template(
             name=args.name,
             port=args.port,
@@ -689,14 +781,24 @@ def _cmd_init(args: argparse.Namespace) -> int:
             disproven_expected_statuses=disproven_statuses,
             negative_empty_json_path=args.negative_empty_json_path,
             disproven_empty_json_path=args.disproven_empty_json_path,
+            negative_empty_root_array=args.negative_empty_root_array,
+            disproven_empty_root_array=args.disproven_empty_root_array,
+            array_lookup_path=args.array_lookup_path,
+            array_lookup_id_field=args.array_lookup_id_field,
             method=args.method,
             auth_scheme=args.auth_scheme,
             auth_header_name=args.auth_header_name,
             auth_cookie_name=args.auth_cookie_name,
+            extra_cookie_refs=extra_cookie_refs,
+            static_cookies=static_cookies,
+            csrf_header_name=args.csrf_header,
+            csrf_token_ref=args.csrf_token_ref,
+            extra_headers=extra_headers,
             query_template=query_template,
             request_body_template=body_template,
             response_mode=args.response_mode,
             expected_content_type_prefix=args.expected_content_type,
+            error_content_type_prefixes=error_content_types,
         )
     except ValueError as exc:
         safe_err = Redactor().redact_and_sanitize(str(exc))
@@ -782,6 +884,8 @@ def _cmd_run(
                 test_case.identity_a_ref,
                 test_case.identity_b_ref,
                 auth_scheme=test_case.auth_profile.scheme,
+                extra_cookie_refs=test_case.auth_profile.extra_cookie_refs,
+                csrf_token_ref=test_case.auth_profile.csrf_token_ref,
             )
         except MissingCredentialError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -789,6 +893,9 @@ def _cmd_run(
 
         redactor = Redactor(creds.all_secrets)
         resolved_mode = MockMode.SECURE if mock_mode == "secure" else MockMode.VULNERABLE_IDOR
+        req_cookies = tuple(
+            sorted([*creds.extra_cookies, *test_case.auth_profile.static_cookies.items()])
+        )
         try:
             mock_cfg = MockTargetConfig(
                 mode=resolved_mode,
@@ -802,6 +909,10 @@ def _cmd_run(
                 auth_scheme=test_case.auth_profile.scheme,
                 auth_header_name=test_case.auth_profile.header_name,
                 auth_cookie_name=test_case.auth_profile.cookie_name,
+                required_extra_headers=tuple(sorted(test_case.extra_headers.items())),
+                required_cookies=req_cookies,
+                required_csrf_header=test_case.auth_profile.csrf_header_name,
+                required_csrf_token=creds.csrf_token,
             )
             with (
                 EvidenceStore(data_dir) as store,

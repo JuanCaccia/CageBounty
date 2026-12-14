@@ -97,6 +97,8 @@ def run_local_suite(
                         test_case.identity_b_ref,
                         env=env,
                         auth_scheme=auth_scheme,
+                        extra_cookie_refs=test_case.auth_profile.extra_cookie_refs,
+                        csrf_token_ref=test_case.auth_profile.csrf_token_ref,
                     )
                 except MissingCredentialError as exc:
                     failed += 1
@@ -118,6 +120,11 @@ def run_local_suite(
                     continue
 
                 redactor = Redactor(creds.all_secrets)
+                req_cookies = tuple(
+                    sorted(
+                        [*creds.extra_cookies, *test_case.auth_profile.static_cookies.items()]
+                    )
+                )
                 try:
                     mock_cfg = MockTargetConfig(
                         mode=mock_mode,
@@ -131,6 +138,10 @@ def run_local_suite(
                         auth_scheme=auth_scheme,
                         auth_header_name=test_case.auth_profile.header_name,
                         auth_cookie_name=test_case.auth_profile.cookie_name,
+                        required_extra_headers=tuple(sorted(test_case.extra_headers.items())),
+                        required_cookies=req_cookies,
+                        required_csrf_header=test_case.auth_profile.csrf_header_name,
+                        required_csrf_token=creds.csrf_token,
                     )
                     with LocalMockServer(mock_cfg) as server:
                         policy = ScopePolicy.from_test_case(

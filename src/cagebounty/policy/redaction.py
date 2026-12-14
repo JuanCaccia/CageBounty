@@ -74,6 +74,8 @@ class RuntimeCredentials:
     identity_b_ref: str
     secret_a: str = field(repr=False)
     secret_b: str = field(repr=False)
+    extra_cookies: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    csrf_token: str | None = field(default=None, repr=False)
 
     def __str__(self) -> str:
         return (
@@ -82,8 +84,13 @@ class RuntimeCredentials:
         )
 
     @property
-    def all_secrets(self) -> tuple[str, str]:
-        return (self.secret_a, self.secret_b)
+    def all_secrets(self) -> tuple[str, ...]:
+        items: list[str] = [self.secret_a, self.secret_b]
+        for _, cookie_val in self.extra_cookies:
+            items.append(cookie_val)
+        if self.csrf_token is not None:
+            items.append(self.csrf_token)
+        return tuple(items)
 
 
 def _validate_secret_value(
@@ -121,8 +128,10 @@ def load_runtime_credentials(
     *,
     env: Mapping[str, str] | None = None,
     auth_scheme: str = "bearer",
+    extra_cookie_refs: Mapping[str, str] | None = None,
+    csrf_token_ref: str | None = None,
 ) -> RuntimeCredentials:
-    """Resolve both identity credentials at runtime; fail closed if either is missing/identical."""
+    """Resolve runtime identities, auxiliary cookie refs, and optional CSRF token (fail-closed)."""
     source = os.environ if env is None else env
     secret_a = _validate_secret_value(
         identity_a_ref, source.get(identity_a_ref), auth_scheme=auth_scheme
@@ -134,11 +143,26 @@ def load_runtime_credentials(
         raise MissingCredentialError(
             "Runtime credentials for identity A and identity B must be distinct"
         )
+
+    resolved_extra_cookies: list[tuple[str, str]] = []
+    if extra_cookie_refs:
+        for cookie_name, env_ref in sorted(extra_cookie_refs.items()):
+            cookie_val = _validate_secret_value(env_ref, source.get(env_ref), auth_scheme="cookie")
+            resolved_extra_cookies.append((cookie_name, cookie_val))
+
+    resolved_csrf: str | None = None
+    if csrf_token_ref is not None:
+        resolved_csrf = _validate_secret_value(
+            csrf_token_ref, source.get(csrf_token_ref), auth_scheme="header"
+        )
+
     return RuntimeCredentials(
         identity_a_ref=identity_a_ref,
         identity_b_ref=identity_b_ref,
         secret_a=secret_a,
         secret_b=secret_b,
+        extra_cookies=tuple(resolved_extra_cookies),
+        csrf_token=resolved_csrf,
     )
 
 
@@ -189,6 +213,7 @@ class Redactor:
         secrets: Iterable[str] = (),
         *,
         extra_sensitive_headers: Iterable[str] = (),
+        extra_safe_request_headers: Iterable[str] = (),
     ) -> None:
         variants: set[str] = set()
         for secret in secrets:
@@ -205,6 +230,11 @@ class Redactor:
         )
         self._sensitive_headers: frozenset[str] = ALWAYS_REDACTED_HEADERS | frozenset(
             h.strip().lower() for h in extra_sensitive_headers if h and h.strip()
+        )
+        self._safe_request_headers: frozenset[str] = SAFE_REQUEST_HEADERS | frozenset(
+            h.strip().lower()
+            for h in extra_safe_request_headers
+            if h and h.strip() and h.strip().lower() not in self._sensitive_headers
         )
 
     def redact_text(self, text: str) -> str:
@@ -292,7 +322,7 @@ class Redactor:
         self, headers: Mapping[str, str] | Iterable[tuple[str, str]]
     ) -> dict[str, str]:
         """Allowlist safe request headers and redact all others + scrub secret values."""
-        return self._redact_headers(headers, SAFE_REQUEST_HEADERS)
+        return self._redact_headers(headers, self._safe_request_headers)
 
     def redact_response_headers(
         self, headers: Mapping[str, str] | Iterable[tuple[str, str]]

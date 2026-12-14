@@ -104,6 +104,63 @@ def parse_status_codes(raw: str) -> tuple[int, ...]:
     return tuple(codes)
 
 
+def parse_header_entries(raw_entries: tuple[str, ...] | list[str]) -> dict[str, str]:
+    """Parse CLI '--extra-header Name: Value' pairs into a dictionary."""
+    result: dict[str, str] = {}
+    seen_lower: set[str] = set()
+    for entry in raw_entries:
+        if ":" not in entry:
+            raise ValueError(f"Extra header must use 'Name: Value' format: {entry!r}")
+        name, val = entry.split(":", 1)
+        clean_name = name.strip()
+        clean_val = val.strip()
+        if not clean_name or not clean_val:
+            raise ValueError(f"Extra header name and value must be non-empty: {entry!r}")
+        lower = clean_name.lower()
+        if lower in seen_lower:
+            raise ValueError(f"Duplicate extra header: {clean_name!r}")
+        seen_lower.add(lower)
+        result[clean_name] = clean_val
+    return result
+
+
+def parse_key_value_pairs(
+    raw_entries: tuple[str, ...] | list[str],
+    *,
+    label: str = "entry",
+) -> dict[str, str]:
+    """Parse repeatable CLI 'key=value' pairs into a dictionary without duplicates."""
+    result: dict[str, str] = {}
+    for entry in raw_entries:
+        if "=" not in entry:
+            raise ValueError(f"{label} must use 'name=value' format: {entry!r}")
+        key, val = entry.split("=", 1)
+        clean_key = key.strip()
+        clean_val = val.strip()
+        if not clean_key or not clean_val:
+            raise ValueError(f"{label} name and value must be non-empty: {entry!r}")
+        if clean_key in result:
+            raise ValueError(f"Duplicate {label} name: {clean_key!r}")
+        result[clean_key] = clean_val
+    return result
+
+
+def parse_content_types(raw: str) -> tuple[str, ...]:
+    """Parse comma-separated MIME prefixes (e.g. 'application/problem+json,text/plain')."""
+    if not raw or not raw.strip():
+        raise ValueError("Content-type list must be non-empty")
+    if contains_unsafe_unicode(raw):
+        raise ValueError("Content-type list must not contain control or BiDi characters")
+    items: list[str] = []
+    for part in raw.split(","):
+        cleaned = part.strip().lower()
+        if not cleaned or "/" not in cleaned:
+            raise ValueError(f"Invalid MIME content type prefix: {part!r}")
+        if cleaned not in items:
+            items.append(cleaned)
+    return tuple(items)
+
+
 def generate_synthetic_marker(label: str) -> str:
     """Generate a unique, clearly synthetic marker string (never real personal data)."""
     cleaned = "".join(ch for ch in label.upper() if ch.isalnum() or ch == "_")[:16] or "ID"
@@ -129,14 +186,24 @@ def build_test_case_template(
     disproven_expected_statuses: tuple[int, ...] = (403, 404),
     negative_empty_json_path: str | None = None,
     disproven_empty_json_path: str | None = None,
+    negative_empty_root_array: bool = False,
+    disproven_empty_root_array: bool = False,
+    array_lookup_path: str | None = None,
+    array_lookup_id_field: str | None = None,
     method: HttpMethod = "GET",
     auth_scheme: AuthScheme = "bearer",
     auth_header_name: str | None = None,
     auth_cookie_name: str | None = None,
+    extra_cookie_refs: Mapping[str, str] | None = None,
+    static_cookies: Mapping[str, str] | None = None,
+    csrf_header_name: str | None = None,
+    csrf_token_ref: str | None = None,
+    extra_headers: Mapping[str, str] | None = None,
     query_template: Mapping[str, str] | None = None,
     request_body_template: Mapping[str, Any] | None = None,
     response_mode: ResponseMode = "json_path",
     expected_content_type_prefix: str = "application/json",
+    error_content_type_prefixes: tuple[str, ...] | None = None,
     schema_version: int | None = None,
 ) -> TestCase:
     """Build and strictly validate a local-only (127.0.0.1) v1 or v2 TestCase template."""
@@ -157,6 +224,9 @@ def build_test_case_template(
         if disproven_empty_json_path is None
         else parse_json_field_path(disproven_empty_json_path)
     )
+    parsed_array_lookup_path = (
+        None if array_lookup_path is None else parse_json_field_path(array_lookup_path)
+    )
     contract = FixtureContract(
         response_mode=response_mode,
         marker_json_path=parsed_marker_path,
@@ -165,22 +235,37 @@ def build_test_case_template(
         disproven_expected_statuses=disproven_expected_statuses,
         negative_empty_json_path=parsed_neg_empty_path,
         disproven_empty_json_path=parsed_disp_empty_path,
+        negative_empty_root_array=negative_empty_root_array,
+        disproven_empty_root_array=disproven_empty_root_array,
+        array_lookup_path=parsed_array_lookup_path,
+        array_lookup_id_field=array_lookup_id_field,
         expected_content_type_prefix=expected_content_type_prefix,
+        error_content_type_prefixes=error_content_type_prefixes,
     )
     auth_profile = AuthProfile(
         scheme=auth_scheme,
         header_name=auth_header_name,
         cookie_name=auth_cookie_name,
+        extra_cookie_refs=dict(extra_cookie_refs or {}),
+        static_cookies=dict(static_cookies or {}),
+        csrf_header_name=csrf_header_name,
+        csrf_token_ref=csrf_token_ref,
     )
 
     uses_v2_features = (
         method != "GET"
         or auth_profile != AuthProfile()
+        or bool(extra_headers)
         or query_template is not None
         or request_body_template is not None
         or response_mode != "json_path"
         or parsed_neg_empty_path is not None
         or parsed_disp_empty_path is not None
+        or negative_empty_root_array
+        or disproven_empty_root_array
+        or error_content_type_prefixes is not None
+        or array_lookup_id_field is not None
+        or parsed_array_lookup_path is not None
         or any(isinstance(seg, int) for seg in parsed_marker_path)
         or (parsed_id_path is not None and any(isinstance(seg, int) for seg in parsed_id_path))
         or "{resource_id}" not in path_template
@@ -220,6 +305,8 @@ def build_test_case_template(
     }
     if effective_version == 2:
         payload["auth_profile"] = auth_profile.model_dump()
+        if extra_headers:
+            payload["extra_headers"] = dict(extra_headers)
         if query_template is not None:
             payload["query_template"] = dict(query_template)
         if request_body_template is not None:

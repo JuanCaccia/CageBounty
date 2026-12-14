@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from cagebounty.config.loader import compute_config_digest
 from cagebounty.config.schema import (
     AuthProfile,
@@ -59,20 +61,38 @@ def build_request_intent(
     credentials: RuntimeCredentials,
     *,
     auth_profile: AuthProfile | None = None,
+    extra_headers: Mapping[str, str] | None = None,
     accept: str = "application/json",
 ) -> RequestIntent:
     """Build an unverified RequestIntent for Identity A (must pass ScopePolicy before send)."""
     profile = AuthProfile() if auth_profile is None else auth_profile
     headers: dict[str, str] = {"Accept": accept}
 
+    if extra_headers:
+        for name, value in sorted(extra_headers.items()):
+            headers[name] = value
+
     if profile.scheme == "bearer":
         headers["Authorization"] = f"Bearer {credentials.secret_a}"
     elif profile.scheme == "header":
         assert profile.header_name is not None
         headers[profile.header_name] = credentials.secret_a
-    elif profile.scheme == "cookie":
+
+    # Assemble deterministic Cookie header when primary cookie, extra runtime cookies, or
+    # static UI cookies are declared.
+    cookie_pairs: dict[str, str] = {}
+    if profile.scheme == "cookie":
         assert profile.cookie_name is not None
-        headers["Cookie"] = f"{profile.cookie_name}={credentials.secret_a}"
+        cookie_pairs[profile.cookie_name] = credentials.secret_a
+    for c_name, c_val in credentials.extra_cookies:
+        cookie_pairs[c_name] = c_val
+    for c_name, c_val in profile.static_cookies.items():
+        cookie_pairs[c_name] = c_val
+    if cookie_pairs:
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in sorted(cookie_pairs.items()))
+
+    if profile.csrf_header_name is not None and credentials.csrf_token is not None:
+        headers[profile.csrf_header_name] = credentials.csrf_token
 
     if control.body is not None:
         headers["Content-Type"] = "application/json"

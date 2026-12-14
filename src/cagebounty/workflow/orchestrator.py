@@ -128,6 +128,8 @@ class IdorOrchestrator:
                 test_case.identity_b_ref,
                 env=env,
                 auth_scheme=auth_profile.scheme,
+                extra_cookie_refs=auth_profile.extra_cookie_refs,
+                csrf_token_ref=auth_profile.csrf_token_ref,
             )
         except MissingCredentialError as exc:
             verdict = VerdictResult(
@@ -159,12 +161,15 @@ class IdorOrchestrator:
                 initial_run.model_copy(update={"state": RunState.RUNNING})
             )
 
-        extra_sensitive_headers = (
-            (auth_profile.header_name,) if auth_profile.header_name is not None else ()
-        )
+        extra_sensitive_headers: list[str] = []
+        if auth_profile.header_name is not None:
+            extra_sensitive_headers.append(auth_profile.header_name)
+        if auth_profile.csrf_header_name is not None:
+            extra_sensitive_headers.append(auth_profile.csrf_header_name)
         redactor = Redactor(
             credentials.all_secrets,
             extra_sensitive_headers=extra_sensitive_headers,
+            extra_safe_request_headers=test_case.extra_headers.keys(),
         )
         collected: list[EvidenceItem] = []
         max_body_bytes = test_case.fixture_contract.max_response_bytes
@@ -215,6 +220,7 @@ class IdorOrchestrator:
                     control,
                     credentials,
                     auth_profile=auth_profile,
+                    extra_headers=test_case.extra_headers,
                     accept=test_case.fixture_contract.expected_content_type_prefix,
                 )
                 try:

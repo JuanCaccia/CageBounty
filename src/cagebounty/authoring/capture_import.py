@@ -33,11 +33,12 @@ from cagebounty.config.schema import (
     TestCase,
     validate_path_template,
 )
-from cagebounty.policy.redaction import Redactor, sanitize_untrusted_text
+from cagebounty.policy.redaction import MIN_SECRET_LENGTH, Redactor, sanitize_untrusted_text
 
 MAX_CAPTURE_BYTES = 5 * 1024 * 1024  # 5 MiB hard cap on offline captures
 _MAX_CAPTURE_ENTRIES = 500
 _MAX_DRAFTS = 64
+_MIN_OPAQUE_COOKIE_SECRET_LEN = 12
 
 _STATIC_EXTENSIONS = frozenset(
     {
@@ -51,6 +52,8 @@ _STATIC_EXTENSIONS = frozenset(
         ".svg",
         ".ico",
         ".webp",
+        ".avif",
+        ".bmp",
         ".woff",
         ".woff2",
         ".ttf",
@@ -58,6 +61,8 @@ _STATIC_EXTENSIONS = frozenset(
         ".map",
         ".mp4",
         ".mp3",
+        ".wasm",
+        ".webmanifest",
     }
 )
 _VERSION_SEG_RE = re.compile(r"^v[0-9]+$", re.IGNORECASE)
@@ -412,16 +417,18 @@ def _detect_auth_and_secrets(
         if not stripped_val:
             continue
         if lower == "authorization":
-            secrets_found.append(stripped_val)
+            if len(stripped_val) >= MIN_SECRET_LENGTH:
+                secrets_found.append(stripped_val)
             if stripped_val.lower().startswith("bearer "):
                 token = stripped_val[7:].strip()
-                if token:
+                if len(token) >= MIN_SECRET_LENGTH:
                     secrets_found.append(token)
                 bearer_detected = True
             elif custom_header is None:
                 custom_header = "Authorization"
         elif lower in _AUTH_HEADER_CANDIDATES:
-            secrets_found.append(stripped_val)
+            if len(stripped_val) >= MIN_SECRET_LENGTH:
+                secrets_found.append(stripped_val)
             if custom_header is None and _SAFE_HEADER_NAME_RE.fullmatch(name.strip()):
                 custom_header = name.strip()
         elif lower == "cookie":
@@ -432,14 +439,17 @@ def _detect_auth_and_secrets(
                 c_name, c_val = part.split("=", 1)
                 c_name = c_name.strip()
                 c_val = c_val.strip()
-                if c_val:
+                is_auth_cookie = any(hint in c_name.lower() for hint in _AUTH_COOKIE_HINTS)
+                if (is_auth_cookie and len(c_val) >= MIN_SECRET_LENGTH) or (
+                    len(c_val) >= _MIN_OPAQUE_COOKIE_SECRET_LEN
+                ):
                     secrets_found.append(c_val)
                 if not _SAFE_COOKIE_NAME_RE.fullmatch(c_name):
                     continue
-                if any(hint in c_name.lower() for hint in _AUTH_COOKIE_HINTS):
+                if is_auth_cookie:
                     if cookie_name is None:
                         cookie_name = c_name
-                elif fallback_cookie is None and len(c_val) >= 4:
+                elif fallback_cookie is None and len(c_val) >= MIN_SECRET_LENGTH:
                     fallback_cookie = c_name
             if cookie_name is None and fallback_cookie is not None:
                 cookie_name = fallback_cookie

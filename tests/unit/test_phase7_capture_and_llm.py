@@ -276,3 +276,75 @@ def test_llm_protocol_parser_and_client_boundary_guards() -> None:
             endpoint="https://api.openai.com/v1/chat/completions",
             env={},
         )
+
+
+def test_har_import_handles_short_locale_cookies_and_avif_assets(tmp_path: Path) -> None:
+    """Short non-auth cookies like language=en must not cause Redactor false-positives."""
+    continue_code = "cont_opaque_cookie_value_60_chars_long_1234567890abcdef12345"
+    har = {
+        "log": {
+            "version": "1.2",
+            "entries": [
+                {
+                    "request": {
+                        "method": "GET",
+                        "url": "http://127.0.0.1:3000/rest/basket/6",
+                        "headers": [
+                            {"name": "Authorization", "value": f"Bearer {_CAPTURED_BEARER}"},
+                            {
+                                "name": "Cookie",
+                                "value": (
+                                    f"language=en; welcomebanner_status=dismiss; "
+                                    f"continueCode={continue_code}; token={_CAPTURED_BEARER}"
+                                ),
+                            },
+                        ],
+                    },
+                    "response": {
+                        "status": 304,
+                        "headers": [],
+                        "content": {},
+                    },
+                },
+                {
+                    "request": {
+                        "method": "GET",
+                        "url": "http://127.0.0.1:3000/assets/public/images/apple_juice-1x.avif",
+                        "headers": [],
+                    },
+                    "response": {"status": 200, "headers": [], "content": {}},
+                },
+                {
+                    "request": {
+                        "method": "GET",
+                        "url": "http://127.0.0.1:3000/api/Addresss",
+                        "headers": [
+                            {"name": "Authorization", "value": f"Bearer {_CAPTURED_BEARER}"}
+                        ],
+                    },
+                    "response": {
+                        "status": 200,
+                        "headers": [{"name": "Content-Type", "value": "application/json"}],
+                        "content": {"text": '{"status":"success","data":[]}'},
+                    },
+                },
+            ],
+        }
+    }
+    har_path = tmp_path / "juice.har"
+    har_path.write_text(json.dumps(har), encoding="utf-8")
+
+    report = import_capture_drafts(har_path, target_port=3000)
+    assert report.entries_inspected == 3
+    assert len(report.drafts) == 1
+    draft = report.drafts[0]
+    assert draft.observed_path_template == "/rest/basket/{resource_id}"
+    assert draft.detected_auth_scheme == "bearer"
+    assert draft.test_case.resource_a_id == "6"
+    assert draft.test_case.resource_b_id == "7"
+    assert draft.test_case.target_origin == "http://127.0.0.1:3000"
+
+    dumped = json.dumps(report.model_dump(mode="json"))
+    assert _CAPTURED_BEARER not in dumped
+    assert continue_code not in dumped
+

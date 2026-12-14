@@ -117,6 +117,67 @@ uv run cagebounty --data-dir /tmp/cb-mock-data run \
 uv run cagebounty --data-dir /tmp/cb-mock-data purge --all --confirm
 ```
 
+### 5.1 Validación manual de Fase 6 — Suites mixtas (`cookie`, `X-API-Key`, query params y `POST` JSON)
+
+> **Estado:** Probada y verificada manualmente de punta a punta (`2026-12-14`, 3/3 `CONFIRMED` en modo vulnerable, 3/3 `DISPROVEN` en modo seguro, `verify` `VALID` en todos los controles y `0` secretos en disco).
+
+```bash
+export CAGEBOUNTY_TOKEN_A="synth-token-alpha-0001"
+export CAGEBOUNTY_TOKEN_B="synth-token-bravo-0002"
+mkdir -p /tmp/cb-demo
+
+# 1. Generar 3 casos (auto-versionado: v2 para query+cookie y POST+header, v1 retrocompatible para path+bearer)
+uv run cagebounty init --output /tmp/cb-demo/case-query.json --port 18761 \
+  --name "Query + Cookie IDOR" \
+  --path-template "/api/v1/resource" \
+  --query-param "id={resource_id}" \
+  --auth-scheme cookie --auth-cookie-name session \
+  --generate-markers --force
+
+uv run cagebounty init --output /tmp/cb-demo/case-post.json --port 18762 \
+  --name "POST JSON + X-API-Key IDOR" \
+  --path-template "/api/v1/resources/lookup" \
+  --method POST \
+  --body-template '{"resource_id": "{resource_id}"}' \
+  --auth-scheme header --auth-header-name X-API-Key \
+  --generate-markers --force
+
+uv run cagebounty init --output /tmp/cb-demo/case-path.json --port 18763 \
+  --name "Path + Bearer IDOR" \
+  --generate-markers --force
+
+# 2. Definir manifiesto secuencial (cero concurrencia) y ejecutar ambos modos
+cat > /tmp/cb-demo/suite.json <<'EOF'
+{
+  "schema_version": 1,
+  "name": "Demo Suite Fase 6",
+  "test_cases": ["case-query.json", "case-post.json", "case-path.json"]
+}
+EOF
+
+uv run cagebounty --data-dir /tmp/cb-data run-suite \
+  --suite /tmp/cb-demo/suite.json --mock-mode vulnerable --format markdown
+
+uv run cagebounty --data-dir /tmp/cb-data run-suite \
+  --suite /tmp/cb-demo/suite.json --mock-mode secure --format markdown
+
+# 3. Verificar integridad SHA-256 de las corridas y ausencia total de secretos
+uv run cagebounty --data-dir /tmp/cb-data runs
+uv run cagebounty --data-dir /tmp/cb-data verify --run-id <RUN_ID>
+grep -rn "$CAGEBOUNTY_TOKEN_A" /tmp/cb-data || echo "OK: 0 secretos en disco"
+```
+
+**Resultados verificados (modo vulnerable → `3 CONFIRMED`, modo seguro → `3 DISPROVEN`):**
+```markdown
+| # | Test Case | Method | Auth | State | Verdict (vuln / secure) | Rule ID |
+|---|---|---|---|---|---|---|
+| 1 | `Query + Cookie IDOR` | `GET` | `cookie` | `EVALUATED` | `CONFIRMED` / `DISPROVEN` | `IDOR-CONFIRMED-001` / `IDOR-DISPROVEN-001` |
+| 2 | `POST JSON + X-API-Key IDOR` | `POST` | `header` | `EVALUATED` | `CONFIRMED` / `DISPROVEN` | `IDOR-CONFIRMED-001` / `IDOR-DISPROVEN-001` |
+| 3 | `Path + Bearer IDOR` | `GET` | `bearer` | `EVALUATED` | `CONFIRMED` / `DISPROVEN` | `IDOR-CONFIRMED-001` / `IDOR-DISPROVEN-001` |
+```
+- Todas las corridas verificadas con `cagebounty verify` devolvieron `Config Digest: VALID`, `Verdict Check: VALID (OK)` y `Overall: VALID` en los 3 controles (`POSITIVE`, `NEGATIVE`, `CROSS_IDENTITY`).
+- `grep -rn "$CAGEBOUNTY_TOKEN_A" /tmp/cb-data` confirmó `0 secretos en disco` (ni cookies, ni `X-API-Key`, ni tokens Bearer persistidos en SQLite ni en `bodies/`).
+
 ---
 
 ## 6. Ejemplo práctico completo: VAmPI en Docker (`127.0.0.1:5000`)

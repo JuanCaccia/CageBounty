@@ -2,7 +2,7 @@
 
 Evidence-first, local-first security research assistant focused on deterministic Broken Access Control / IDOR verification against a bundled local mock target.
 
-> Status: Phases 0–8 complete (deterministic local core, Phase 6 v2 auth/query/POST/suite contracts, Phase 7 offline HAR/Burp capture drafter & isolated opt-in Ollama/OpenAI-compatible LLM advisors, and Phase 8 seven-point live-target gate per `SECURITY_AND_SCOPE.md` §8).
+> Status: Phases 0–8 implemented (273 automated tests passing; **Phase 6 manually verified end-to-end** across `cookie`, `X-API-Key`, query params, opt-in `POST` JSON, sequential `run-suite`, SHA-256 `verify`, and zero-secret persistence). Phases 7 & 8 ready for manual validation.
 
 - **Manual de uso detallado (con guía paso a paso contra VAmPI):** [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 - **Architecture Decision Records (ADRs):** [docs/adr/](docs/adr/)

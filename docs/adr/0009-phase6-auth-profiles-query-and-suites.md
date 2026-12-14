@@ -1,6 +1,6 @@
 # ADR-0009: Phase 6 Real-World Auth Profiles, Query/POST Contracts, Flexible Verifier, and Sequential Suites
 
-- **Status:** Accepted
+- **Status:** Accepted & Verified (manual E2E suite validation passed 2026-12-14)
 - **Date:** 2026-12-12
 
 ## Context

@@ -488,6 +488,12 @@ Esta validación puso a prueba dos comportamientos frecuentes en APIs reales y G
   - `Juice Shop Basket BOLA check` (`Run ID 7f7e7afd-ad38-4635-b93f-26b0a795c932`) → **`CONFIRMED`** (`IDOR-CONFIRMED-001`), `verify` → `Config Digest: VALID`, `Verdict Check: VALID (OK)`, `Overall: VALID` en los 3 controles.
 - **Reporte y redacción:** `export --format markdown --template disclosure` generado sin errores y `grep -rn "$CAGEBOUNTY_TOKEN_A"` sobre el directorio de evidencia y el reporte confirmó `OK: 0 secretos en disco`.
 
+**Validación de `draft-from-capture` con HAR real de navegador (`juice.har`, 21 entradas):**
+- El primer intento contra el HAR real detectó un bug de falsos positivos en la redacción: cookies cortas de UI/idioma como `language=en` entraban al `Redactor` y coincidían dentro de nombres de claves del esquema (`identity_a_ref`, `expected_content_type_prefix`), descartando el candidato. Tras filtrar cookies cortas no-auth (`< 12` chars) y agregar `.avif` a las extensiones estáticas:
+  - Generó `01-get-rest-basket-resource-id.json` (`0600`) + `suite.json` con `schema_version: 2`, `target_origin: http://127.0.0.1:3000`, `resource_path_template: /rest/basket/{resource_id}`, `resource_a_id: "6"`, `resource_b_id: "7"`, `auth_profile.scheme: "bearer"`.
+  - Infirió automáticamente `marker_json_path: ["data", "Products", 0, "description"]` y `resource_id_json_path: ["data", "id"]` desde el JSON capturado.
+  - `grep -rn "eyJ"` y `grep -rn "$CAGEBOUNTY_TOKEN_A"` sobre `/tmp/cb-juice/drafts` confirmaron `OK: 0 JWTs` y `OK: 0 secretos en los borradores`.
+
 ---
 
 ## 8. Solución de problemas frecuentes

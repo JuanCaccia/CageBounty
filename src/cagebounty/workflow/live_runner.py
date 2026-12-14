@@ -97,9 +97,17 @@ def build_dry_run_plan(
         )
         for c in test_plan.controls
     )
+    semantic_config_digest = hashlib.sha256(
+        json.dumps(
+            test_case.model_dump(mode="json", exclude={"id", "created_at"}),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+    ).hexdigest()
     approval_payload = {
         "policy_digest": policy_digest,
-        "config_digest": test_plan.config_digest,
+        "semantic_config_digest": semantic_config_digest,
         "target_origin": test_case.target_origin,
         "controls": [
             {

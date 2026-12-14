@@ -288,8 +288,18 @@ def test_gate5_and_gate6_dry_run_default_approval_emergency_stop_and_audit_chain
         )
         == 0
     )
-    tc = _make_live_case()
-    case_path.write_text(json.dumps(tc.model_dump(mode="json")), encoding="utf-8")
+    # Write live_case.json WITHOUT id/created_at (hand-authored JSON) and verify stable digest
+    raw_tc = _make_live_case().model_dump(mode="json", exclude={"id", "created_at"})
+    case_path.write_text(json.dumps(raw_tc), encoding="utf-8")
+
+    from cagebounty.config.loader import load_test_case
+    from cagebounty.policy.live_scope import load_program_policy
+
+    loaded_policy = load_program_policy(policy_path)
+    plan_reload_1, _ = build_dry_run_plan(load_test_case(case_path), loaded_policy)
+    plan_reload_2, _ = build_dry_run_plan(load_test_case(case_path), loaded_policy)
+    assert plan_reload_1.plan_approval_digest == plan_reload_2.plan_approval_digest
+    tc = load_test_case(case_path)
 
     # 1. Default run-live is zero-network dry-run (exit 0)
     assert (

@@ -1,0 +1,683 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="CageBounty local security verification workbench (127.0.0.1 only)">
+  <meta name="cb-ui-token" content="{{CB_UI_TOKEN}}">
+  <title>CageBounty — Local Workbench</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Navegación principal">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">CB</div>
+        <div>
+          <div class="brand-name">CageBounty</div>
+          <div class="brand-sub">127.0.0.1 · Local Engine</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="main-nav">
+        <button class="nav-item active" data-view="dashboard" id="nav-dashboard" type="button">
+          <span class="nav-label">Dashboard</span>
+          <span class="nav-hint">Actividad</span>
+        </button>
+        <button class="nav-item" data-view="cases" id="nav-cases" type="button">
+          <span class="nav-label">Cases</span>
+          <span class="nav-hint">Casos &amp; HAR</span>
+        </button>
+        <button class="nav-item" data-view="execute" id="nav-execute" type="button">
+          <span class="nav-label">Execute</span>
+          <span class="nav-hint">Dry-Run &amp; Run</span>
+        </button>
+        <button class="nav-item" data-view="runs" id="nav-runs" type="button">
+          <span class="nav-label">Runs</span>
+          <span class="nav-hint">Evidencias</span>
+        </button>
+        <button class="nav-item" data-view="reports" id="nav-reports" type="button">
+          <span class="nav-label">Reports</span>
+          <span class="nav-hint">Disclosure</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="safety-box">
+          <div class="safety-row">
+            <span class="safety-title">Kill-Switch</span>
+            <span class="badge badge-neutral" id="ks-badge">INACTIVO</span>
+          </div>
+          <button class="btn btn-danger-outline btn-sm btn-block" id="btn-toggle-ks" type="button">
+            Activar Emergency Stop
+          </button>
+        </div>
+
+        <div class="safety-box">
+          <div class="safety-row">
+            <span class="safety-title">Tokens Runtime</span>
+            <span class="mono-sm" id="ram-summary">0 activos</span>
+          </div>
+          <button class="btn btn-secondary btn-sm btn-block" id="btn-open-vault" type="button">
+            Gestionar RAM / Env
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h1 class="page-title" id="page-title">Dashboard</h1>
+          <p class="page-subtitle" id="page-subtitle">Runs recientes, estados deterministas y salud de auditoría</p>
+        </div>
+        <div class="topbar-actions">
+          <span class="audit-pill" id="topbar-audit">Audit: verificando…</span>
+          <button class="btn btn-secondary btn-sm" id="btn-refresh" type="button">Actualizar</button>
+        </div>
+      </header>
+
+      <div id="toast-bar" class="toast-bar hidden" role="status" aria-live="polite"></div>
+
+      <!-- 1. DASHBOARD -->
+      <section class="view active" id="view-dashboard" aria-labelledby="page-title">
+        <div class="kpi-grid">
+          <article class="kpi-card">
+            <div class="kpi-label">CONFIRMED</div>
+            <div class="kpi-value kpi-confirmed" id="kpi-confirmed">0</div>
+            <div class="kpi-meta">Hallazgos deterministas</div>
+          </article>
+          <article class="kpi-card">
+            <div class="kpi-label">DISPROVEN</div>
+            <div class="kpi-value kpi-disproven" id="kpi-disproven">0</div>
+            <div class="kpi-meta">Controles protegidos</div>
+          </article>
+          <article class="kpi-card">
+            <div class="kpi-label">UNRESOLVED</div>
+            <div class="kpi-value kpi-unresolved" id="kpi-unresolved">0</div>
+            <div class="kpi-meta">Fail-closed / revisar contrato</div>
+          </article>
+          <article class="kpi-card">
+            <div class="kpi-label">Workspace</div>
+            <div class="kpi-value" id="kpi-workspace">0</div>
+            <div class="kpi-meta" id="kpi-workspace-meta">0 casos · 0 policies · 0 suites</div>
+          </article>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Runs recientes</h2>
+            <button class="btn btn-primary btn-sm" id="dash-go-execute" type="button">Ir a Execute</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Veredicto</th>
+                  <th>Motor</th>
+                  <th>Caso</th>
+                  <th>Target</th>
+                  <th>Estado</th>
+                  <th>Fecha (UTC)</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="dash-runs-body">
+                <tr><td colspan="7" class="empty-cell">Sin corridas registradas aún.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Credenciales runtime detectadas</h2>
+            <button class="btn btn-secondary btn-sm" id="dash-open-vault" type="button">Cargar en RAM</button>
+          </div>
+          <p class="help-text">
+            Los tokens nunca se escriben en disco, SQLite ni <code>localStorage</code>. Se leen del shell o de la RAM temporal del proceso Python.
+          </p>
+          <div class="env-chip-list" id="dash-env-chips"></div>
+        </div>
+      </section>
+
+      <!-- 2. CASES -->
+      <section class="view" id="view-cases" aria-label="Gestión de casos">
+        <div class="subtabs" role="tablist">
+          <button class="subtab active" data-subtab="cases-list" type="button">Casos, Policies y Suites</button>
+          <button class="subtab" data-subtab="cases-new" type="button">Nuevo Caso (BOLA / BFLA / GraphQL)</button>
+          <button class="subtab" data-subtab="cases-policy" type="button">Nueva Policy VDP</button>
+          <button class="subtab" data-subtab="cases-import" type="button">Importar HAR / Burp</button>
+        </div>
+
+        <div class="subview active" id="subview-cases-list">
+          <div class="split-layout">
+            <div class="panel">
+              <div class="panel-header">
+                <h2>Casos en workspace</h2>
+                <span class="mono-sm" id="ws-path-label"></span>
+              </div>
+              <div class="list-stack" id="ws-cases-list"></div>
+
+              <div class="section-divider"></div>
+              <div class="panel-header">
+                <h2>Program Policies (VDP)</h2>
+              </div>
+              <div class="list-stack" id="ws-policies-list"></div>
+
+              <div class="section-divider"></div>
+              <div class="panel-header">
+                <h2>Suites</h2>
+              </div>
+              <div class="list-stack" id="ws-suites-list"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2 id="editor-title">Editor JSON validado</h2>
+                <div class="btn-row">
+                  <button class="btn btn-secondary btn-sm hidden" id="btn-promote-open" type="button">Promover a Live</button>
+                  <button class="btn btn-danger-outline btn-sm hidden" id="btn-delete-file" type="button">Eliminar</button>
+                  <button class="btn btn-primary btn-sm" id="btn-save-file" type="button" disabled>Validar y Guardar</button>
+                </div>
+              </div>
+              <p class="help-text" id="editor-meta">Seleccioná un caso, policy o suite de la izquierda para inspeccionar o editar con validación estricta del esquema.</p>
+              <textarea class="code-editor" id="ws-json-editor" spellcheck="false" placeholder="Seleccioná un archivo del workspace…"></textarea>
+              <div class="inline-panel hidden" id="promote-panel">
+                <h3>Promover borrador a Live (schema v3)</h3>
+                <div class="form-grid">
+                  <label>
+                    <span>Target Origin (https://…)</span>
+                    <input type="text" id="prom-origin" placeholder="https://api.programa.com">
+                  </label>
+                  <label>
+                    <span>Program Policy</span>
+                    <select id="prom-policy"></select>
+                  </label>
+                  <label>
+                    <span>Archivo salida (.json)</span>
+                    <input type="text" id="prom-output" placeholder="live-case.json">
+                  </label>
+                </div>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="prom-ack">
+                  <span>Confirmo que revisé los marcadores sintéticos y paths antes de promover a Live</span>
+                </label>
+                <div class="btn-row">
+                  <button class="btn btn-primary btn-sm" id="btn-promote-submit" type="button">Promover (0 tráfico)</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-promote-cancel" type="button">Cancelar</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="subview" id="subview-cases-new">
+          <form class="panel" id="form-create-case">
+            <div class="panel-header">
+              <h2>Crear Test Case</h2>
+              <button class="btn btn-primary btn-sm" type="submit">Crear archivo</button>
+            </div>
+            <div class="form-grid">
+              <label>
+                <span>Motor determinista</span>
+                <select id="nc-engine">
+                  <option value="bola">BOLA / IDOR (3 controles horizontales)</option>
+                  <option value="bfla">BFLA (3 controles verticales por rol)</option>
+                </select>
+              </label>
+              <label>
+                <span>Nombre de archivo (.json)</span>
+                <input type="text" id="nc-filename" required placeholder="mi-caso-vdp.json">
+              </label>
+              <label>
+                <span>Nombre descriptivo</span>
+                <input type="text" id="nc-name" required placeholder="Orders BOLA Check">
+              </label>
+              <label>
+                <span>Modo de destino</span>
+                <select id="nc-mode">
+                  <option value="local">Local (http://127.0.0.1:&lt;port&gt;)</option>
+                  <option value="live">Live HTTPS (schema v3 · requiere policy)</option>
+                </select>
+              </label>
+              <label>
+                <span>Puerto local (si Local)</span>
+                <input type="number" id="nc-port" value="18765" min="1" max="65535">
+              </label>
+              <label>
+                <span>Target Origin HTTPS (si Live)</span>
+                <input type="text" id="nc-origin" placeholder="https://api.example.com">
+              </label>
+              <label>
+                <span>Método HTTP</span>
+                <select id="nc-method">
+                  <option value="GET">GET</option>
+                  <option value="POST">POST</option>
+                  <option value="PUT">PUT (BFLA opt-in)</option>
+                  <option value="PATCH">PATCH (BFLA opt-in)</option>
+                  <option value="DELETE">DELETE (BFLA opt-in)</option>
+                </select>
+              </label>
+              <label>
+                <span>Path template</span>
+                <input type="text" id="nc-path" value="/api/v1/resources/{resource_id}" required>
+              </label>
+              <label>
+                <span>Auth scheme</span>
+                <select id="nc-auth">
+                  <option value="bearer">bearer (Authorization: Bearer)</option>
+                  <option value="header">header (X-API-Key, etc.)</option>
+                  <option value="cookie">cookie (session cookie)</option>
+                </select>
+              </label>
+              <label>
+                <span>Auth header / cookie name (si aplica)</span>
+                <input type="text" id="nc-auth-name" placeholder="X-API-Key o session">
+              </label>
+              <label>
+                <span>Marker JSON path</span>
+                <input type="text" id="nc-marker-path" value="resource.marker">
+              </label>
+              <label>
+                <span>Resource ID JSON path (o 'none')</span>
+                <input type="text" id="nc-id-path" value="resource.id">
+              </label>
+            </div>
+
+            <div class="form-grid" id="nc-bola-fields">
+              <label>
+                <span>Resource A ID</span>
+                <input type="text" id="nc-res-a" value="resource-a">
+              </label>
+              <label>
+                <span>Resource B ID</span>
+                <input type="text" id="nc-res-b" value="resource-b">
+              </label>
+              <label>
+                <span>Negative Resource ID</span>
+                <input type="text" id="nc-res-neg" value="resource-nonexistent">
+              </label>
+              <label>
+                <span>Marker A (opcional, auto si vacío)</span>
+                <input type="text" id="nc-marker-a" placeholder="SYNTH_MARKER_A_001">
+              </label>
+              <label>
+                <span>Marker B (opcional, auto si vacío)</span>
+                <input type="text" id="nc-marker-b" placeholder="SYNTH_MARKER_B_002">
+              </label>
+              <label>
+                <span>Negative / Disproven statuses</span>
+                <input type="text" id="nc-neg-statuses" placeholder="404 (ej: 400,404)">
+              </label>
+              <label>
+                <span>Negative empty JSON path (soft-404)</span>
+                <input type="text" id="nc-neg-empty" placeholder="ej: data">
+              </label>
+              <label>
+                <span>Disproven empty JSON path</span>
+                <input type="text" id="nc-disp-empty" placeholder="ej: data">
+              </label>
+            </div>
+
+            <details class="accordion">
+              <summary>Opciones avanzadas (GraphQL, headers auxiliares, CSRF, mutaciones opt-in)</summary>
+              <div class="form-grid accordion-body">
+                <label>
+                  <span>GraphQL operationName</span>
+                  <input type="text" id="nc-gql-name" placeholder="GetOrder">
+                </label>
+                <label>
+                  <span>GraphQL variables JSON</span>
+                  <input type="text" id="nc-gql-vars" placeholder='{"id": "{resource_id}"}'>
+                </label>
+                <label class="span-2">
+                  <span>GraphQL query / mutation</span>
+                  <textarea id="nc-gql-query" rows="3" placeholder="query GetOrder($id: ID!) { order(id: $id) { id secret } }"></textarea>
+                </label>
+                <label>
+                  <span>Extra headers (1 por línea: Name: Value)</span>
+                  <textarea id="nc-extra-hdrs" rows="2" placeholder="X-Tenant-ID: acme"></textarea>
+                </label>
+                <label>
+                  <span>Query params (1 por línea: key=value)</span>
+                  <textarea id="nc-query-params" rows="2" placeholder="id={resource_id}"></textarea>
+                </label>
+                <label>
+                  <span>CSRF header name</span>
+                  <input type="text" id="nc-csrf-hdr" placeholder="X-CSRF-Token">
+                </label>
+                <label>
+                  <span>CSRF env var ref</span>
+                  <input type="text" id="nc-csrf-ref" placeholder="CAGEBOUNTY_CSRF_A">
+                </label>
+                <label class="span-2">
+                  <span>Canary attestation (requerido para PUT/PATCH/DELETE o GraphQL mutation)</span>
+                  <input type="text" id="nc-canary" placeholder="Isolated synthetic canary owned exclusively by researcher">
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="nc-allow-mut">
+                  <span>Habilitar operación mutante (doble opt-in)</span>
+                </label>
+              </div>
+            </details>
+          </form>
+        </div>
+
+        <div class="subview" id="subview-cases-policy">
+          <form class="panel" id="form-create-policy">
+            <div class="panel-header">
+              <h2>Nueva AuthorizedProgramPolicy (VDP / Bug Bounty)</h2>
+              <button class="btn btn-primary btn-sm" type="submit">Guardar Policy</button>
+            </div>
+            <div class="form-grid">
+              <label>
+                <span>Archivo (.json)</span>
+                <input type="text" id="pol-filename" required placeholder="vdp-acme-policy.json">
+              </label>
+              <label>
+                <span>Nombre del programa</span>
+                <input type="text" id="pol-name" required placeholder="Acme VDP">
+              </label>
+              <label>
+                <span>URL del programa (https://)</span>
+                <input type="url" id="pol-url" required placeholder="https://security.example.com/vdp">
+              </label>
+              <label>
+                <span>Tu handle de investigador</span>
+                <input type="text" id="pol-handle" required placeholder="juancaccia">
+              </label>
+              <label>
+                <span>Rate limit (req/min, 1..60)</span>
+                <input type="number" id="pol-rpm" value="6" min="1" max="60">
+              </label>
+              <label class="span-2">
+                <span>In-scope origins (1 por línea, exact https://host)</span>
+                <textarea id="pol-origins" rows="2" required placeholder="https://api.example.com"></textarea>
+              </label>
+              <label>
+                <span>In-scope path prefixes (1 por línea)</span>
+                <textarea id="pol-in-paths" rows="2">/api/</textarea>
+              </label>
+              <label>
+                <span>Out-of-scope path prefixes (deny-wins, 1 por línea)</span>
+                <textarea id="pol-oos-paths" rows="2" placeholder="/api/admin"></textarea>
+              </label>
+              <label class="span-2">
+                <span>Out-of-scope hosts (deny-wins, 1 por línea)</span>
+                <textarea id="pol-oos-hosts" rows="2" placeholder="payments.example.com"></textarea>
+              </label>
+            </div>
+          </form>
+        </div>
+
+        <div class="subview" id="subview-cases-import">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Importar capturas HAR / Burp XML (Simple o Dual A/B)</h2>
+              <button class="btn btn-primary btn-sm" id="btn-run-import" type="button">Procesar y generar borradores</button>
+            </div>
+            <p class="help-text">
+              Las credenciales y valores PII nunca se persisten en los borradores generados. En modo A/B, los marcadores candidatos se infieren solo en memoria.
+            </p>
+            <div class="form-grid">
+              <label>
+                <span>Prefijo de archivos</span>
+                <input type="text" id="imp-prefix" value="vdp-draft">
+              </label>
+              <label>
+                <span>Puerto local (opcional)</span>
+                <input type="number" id="imp-port" placeholder="8765" min="1" max="65535">
+              </label>
+              <label>
+                <span>Captura A (HAR o Burp XML — obligatoria)</span>
+                <input type="file" id="imp-file-a" accept=".har,.json,.xml">
+              </label>
+              <label>
+                <span>Captura B (HAR de Cuenta B — opcional para diff A/B)</span>
+                <input type="file" id="imp-file-b" accept=".har,.json,.xml">
+              </label>
+            </div>
+            <div class="inline-result hidden" id="import-result"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. EXECUTE -->
+      <section class="view" id="view-execute" aria-label="Ejecutar plan">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Configurar ejecución</h2>
+            <div class="mode-switch" role="group" aria-label="Modo de ejecución">
+              <button class="mode-btn active" data-exec-mode="local" id="mode-local-btn" type="button">Local (127.0.0.1)</button>
+              <button class="mode-btn" data-exec-mode="live" id="mode-live-btn" type="button">Live VDP (Gate 1–7)</button>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <label>
+              <span>Objetivo</span>
+              <select id="exec-target-kind">
+                <option value="case">Caso individual</option>
+                <option value="suite">Suite de casos</option>
+              </select>
+            </label>
+            <label id="exec-case-wrap">
+              <span>Caso</span>
+              <select id="exec-case-select"></select>
+            </label>
+            <label id="exec-suite-wrap" class="hidden">
+              <span>Suite</span>
+              <select id="exec-suite-select"></select>
+            </label>
+            <label id="exec-policy-wrap" class="hidden">
+              <span>AuthorizedProgramPolicy</span>
+              <select id="exec-policy-select"></select>
+            </label>
+            <label id="exec-local-backend-wrap">
+              <span>Destino local</span>
+              <select id="exec-local-backend">
+                <option value="mock_vulnerable">Mock local (vulnerable)</option>
+                <option value="mock_secure">Mock local (secure)</option>
+                <option value="port">Servicio local en 127.0.0.1:&lt;port&gt;</option>
+              </select>
+            </label>
+            <label id="exec-local-port-wrap" class="hidden">
+              <span>Puerto local autorizado</span>
+              <input type="number" id="exec-local-port" value="3000" min="1" max="65535">
+            </label>
+          </div>
+
+          <div class="btn-row action-bar">
+            <button class="btn btn-primary" id="btn-exec-local" type="button">Ejecutar en Local</button>
+            <button class="btn btn-primary hidden" id="btn-exec-dryrun" type="button">1. Generar Dry-Run Plan (0 tráfico)</button>
+            <button class="btn btn-danger-outline" id="btn-exec-ks" type="button">Emergency Stop</button>
+          </div>
+        </div>
+
+        <div class="panel hidden" id="dryrun-panel">
+          <div class="panel-header">
+            <h2>Revisión de Dry-Run &amp; Aprobación Humana (Gate 5)</h2>
+            <span class="badge badge-neutral">0 REQUESTS ENVIADOS</span>
+          </div>
+          <pre class="code-output" id="dryrun-text"></pre>
+          <div class="approval-box">
+            <div class="digest-row">
+              <span>Plan Approval Digest (SHA-256):</span>
+              <code id="dryrun-digest"></code>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="approve-checkbox">
+              <span>Revisé el origen exacto, los paths, el rate limit y autorizo ejecutar este plan exacto</span>
+            </label>
+            <button class="btn btn-danger" id="btn-exec-live-approve" type="button" disabled>
+              2. Aprobar Plan y Ejecutar Live
+            </button>
+          </div>
+        </div>
+
+        <div class="panel hidden" id="exec-result-panel">
+          <div class="panel-header">
+            <h2>Resultado de ejecución</h2>
+            <div class="btn-row">
+              <button class="btn btn-secondary btn-sm hidden" id="btn-exec-open-run" type="button">Inspeccionar en Runs</button>
+              <button class="btn btn-primary btn-sm hidden" id="btn-exec-open-report" type="button">Ver en Reports</button>
+            </div>
+          </div>
+          <div id="exec-result-body"></div>
+        </div>
+      </section>
+
+      <!-- 4. RUNS -->
+      <section class="view" id="view-runs" aria-label="Historial de corridas">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Historial de corridas</h2>
+            <div class="filter-bar">
+              <select id="runs-filter-verdict">
+                <option value="ALL">Todos los veredictos</option>
+                <option value="CONFIRMED">CONFIRMED</option>
+                <option value="DISPROVEN">DISPROVEN</option>
+                <option value="UNRESOLVED">UNRESOLVED</option>
+              </select>
+              <input type="search" id="runs-filter-search" placeholder="Filtrar por caso o target…">
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Veredicto</th>
+                  <th>Motor</th>
+                  <th>Caso</th>
+                  <th>Target</th>
+                  <th>Estado</th>
+                  <th>Run ID</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="runs-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel hidden" id="run-detail-panel">
+          <div class="panel-header">
+            <h2 id="rd-title">Detalle de corrida</h2>
+            <div class="btn-row">
+              <button class="btn btn-secondary btn-sm" id="btn-rd-verify" type="button">Verificar SHA-256</button>
+              <button class="btn btn-primary btn-sm" id="btn-rd-report" type="button">Abrir en Reports</button>
+              <button class="btn btn-danger-outline btn-sm" id="btn-rd-purge" type="button">Purgar</button>
+            </div>
+          </div>
+          <div class="meta-grid" id="rd-meta"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Control</th>
+                  <th>Método</th>
+                  <th>URL Redactada</th>
+                  <th>Status</th>
+                  <th>Estructura JSON (sin valores)</th>
+                  <th>Integridad</th>
+                </tr>
+              </thead>
+              <tbody id="rd-controls-body"></tbody>
+            </table>
+          </div>
+          <div id="rd-diagnostics"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Comparar dos corridas (ej. antes vs. después de remediación)</h2>
+            <button class="btn btn-secondary btn-sm" id="btn-compare-runs" type="button">Comparar</button>
+          </div>
+          <div class="form-grid">
+            <label>
+              <span>Run A (baseline)</span>
+              <select id="cmp-run-a"></select>
+            </label>
+            <label>
+              <span>Run B (comparación)</span>
+              <select id="cmp-run-b"></select>
+            </label>
+          </div>
+          <pre class="code-output hidden" id="cmp-output"></pre>
+        </div>
+      </section>
+
+      <!-- 5. REPORTS -->
+      <section class="view" id="view-reports" aria-label="Reportes y divulgación">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Inspeccionar y exportar reporte</h2>
+            <div class="btn-row">
+              <button class="btn btn-secondary btn-sm" id="btn-rep-copy" type="button" disabled>Copiar</button>
+              <button class="btn btn-primary btn-sm" id="btn-rep-download" type="button" disabled>Descargar</button>
+            </div>
+          </div>
+          <div class="form-grid">
+            <label>
+              <span>Corrida</span>
+              <select id="rep-run-select"></select>
+            </label>
+            <label>
+              <span>Plantilla</span>
+              <select id="rep-template">
+                <option value="disclosure">Responsible Disclosure (con curl redactados)</option>
+                <option value="standard">Reporte técnico estándar</option>
+              </select>
+            </label>
+            <label>
+              <span>Formato</span>
+              <select id="rep-format">
+                <option value="markdown">Markdown (.md)</option>
+                <option value="json">JSON (.json)</option>
+              </select>
+            </label>
+            <label>
+              <span>AI Advisor (opcional, solo consultivo)</span>
+              <select id="rep-ai">
+                <option value="disabled">Deshabilitado (recomendado)</option>
+                <option value="offline">Offline determinista</option>
+                <option value="ollama">Ollama local (127.0.0.1)</option>
+              </select>
+            </label>
+          </div>
+          <div class="btn-row action-bar">
+            <button class="btn btn-primary btn-sm" id="btn-rep-render" type="button">Generar vista previa</button>
+          </div>
+          <pre class="code-output report-preview" id="rep-preview">Seleccioná una corrida y presioná "Generar vista previa".</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- RAM Vault Modal -->
+  <div class="modal-backdrop hidden" id="vault-modal" role="dialog" aria-modal="true" aria-labelledby="vault-title">
+    <div class="modal-card">
+      <div class="panel-header">
+        <h2 id="vault-title">Credenciales Runtime (RAM-only)</h2>
+        <button class="btn btn-secondary btn-sm" id="btn-close-vault" type="button">Cerrar</button>
+      </div>
+      <p class="help-text">
+        Los valores cargados aquí viven únicamente en la memoria RAM del proceso Python y nunca se escriben en disco ni se devuelven al navegador.
+      </p>
+      <div class="env-list" id="vault-list"></div>
+      <form class="vault-form" id="form-vault-set" autocomplete="off">
+        <input type="text" id="vault-var-name" placeholder="CAGEBOUNTY_TOKEN_A" required>
+        <input type="password" id="vault-var-val" placeholder="Valor del token sintético" autocomplete="off" required>
+        <button class="btn btn-primary btn-sm" type="submit">Guardar en RAM</button>
+      </form>
+      <div class="vault-footer">
+        <button class="btn btn-danger-outline btn-sm" id="btn-vault-clear-all" type="button">Limpiar toda la RAM</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

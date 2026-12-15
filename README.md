@@ -73,7 +73,11 @@ uv run cagebounty run-live-suite --suite /tmp/live-suite/suite.json --program-po
 # Re-run with --execute --approve-plan <PLAN_DIGEST> only after reviewing the dry-run output
 uv run cagebounty audit-verify
 
-# 9. Purge local evidence (explicit target + --confirm required)
+# 9. Launch the strictly local 5-screen web UI (127.0.0.1 only, zero external dependencies)
+uv run cagebounty ui --port 8787
+# Opens Dashboard, Cases (create/import HAR/edit/promote), Execute (dry-run + approve + kill-switch), Runs, and Reports
+
+# 10. Purge local evidence (explicit target + --confirm required)
 uv run cagebounty purge --run-id <RUN_ID> --confirm
 ```
 

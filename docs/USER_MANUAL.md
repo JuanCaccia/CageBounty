@@ -518,7 +518,27 @@ Esta validación puso a prueba dos comportamientos frecuentes en APIs reales y G
 
 ---
 
-## 9. Solución de problemas frecuentes
+## 9. Interfaz Web Local (`cagebounty ui`, ADR-0017)
+
+Para trabajar de forma más ágil durante pruebas en un VDP usando **exclusivamente** el motor ya construido (sin dependencias externas ni Node/npm):
+
+```bash
+uv run cagebounty ui --port 8787
+# Opcional: --data-dir /tmp/cb-vdp-data ui --workspace /tmp/cb-vdp-ws --port 8787
+```
+
+- **Seguridad local:** escucha únicamente en `http://127.0.0.1:<port>`, valida `Host` (anti-DNS-rebinding) y `Origin`, exige un token criptográfico por arranque (`X-CageBounty-UI-Token`) y aplica CSP estricta (`default-src 'self'`).
+- **Credenciales híbridas (solo RAM):** lee las variables del shell y permite cargar o sobreescribir tokens en la memoria RAM del proceso Python desde **Gestionar RAM / Env** (nunca se devuelven al navegador ni se escriben en disco o `localStorage`; botón **Limpiar RAM** disponible en todo momento).
+- **Las 5 pantallas:**
+  1. **Dashboard:** runs recientes, contadores `CONFIRMED`/`DISPROVEN`/`UNRESOLVED`, estado del `audit.jsonl` y estado de credenciales runtime.
+  2. **Cases:** listar, editar y validar JSON en vivo, crear casos BOLA/BFLA/GraphQL, crear `AuthorizedProgramPolicy` para tu VDP, importar HAR/Burp (simple o dual A/B) y promover borradores revisados a `schema_version: 3` (`promote-to-live`).
+  3. **Execute:** modo Local (`127.0.0.1`) y modo **Live VDP (Gate 1–7)** con dry-run obligatorio previo, revisión del `Plan Digest` SHA-256, checkbox de aprobación humana explícita y botón de **Emergency Stop (Kill-Switch)**.
+  4. **Runs:** historial filtrable, detalle de los 3 controles con `Body Structure` sin valores, diagnóstico `UNRESOLVED`, verificación SHA-256, purga y comparador lado a lado (`compare`).
+  5. **Reports:** vista previa, copia y descarga en Markdown o JSON (`disclosure` con `curl` redactados o `standard`).
+
+---
+
+## 10. Solución de problemas frecuentes
 
 - **`POSITIVE_CONTROL_INVALID` (`status=401`):** En VAmPI los JWT expiran en 60 segundos por defecto. Levanta el contenedor con `-e tokentimetolive=600` y vuelve a hacer login antes de ejecutar `cagebounty run`.
 - **`Error: explicit local target authorization is required` (exit `2`):** `cagebounty run` falla cerrado si no indicas `--authorized-port <PORT>` (coincidiendo exactamente con `target_origin`) o `--mock-mode {secure,vulnerable}`.

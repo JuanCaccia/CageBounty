@@ -1113,6 +1113,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Overwrite --disclosure-output if it already exists.",
     )
 
+    p_ui = sub.add_parser(
+        "ui",
+        help=(
+            "Start the strictly local (127.0.0.1) CageBounty web interface wrapping the "
+            "existing engine (Dashboard, Cases, Execute, Runs, Reports)."
+        ),
+    )
+    p_ui.add_argument(
+        "--port",
+        type=int,
+        default=8787,
+        help="Local 127.0.0.1 port to bind (default: 8787).",
+    )
+    p_ui.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help=(
+            "Workspace directory for cases/, policies/, and suites/ "
+            "(default: <data-dir>/workspace)."
+        ),
+    )
+
     return parser
 
 
@@ -2696,8 +2719,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             confirm=args.confirm,
             data_dir=data_dir,
         )
+    if args.command == "ui":
+        return _cmd_ui(
+            port=args.port,
+            workspace=args.workspace,
+            data_dir=data_dir,
+        )
 
     return 2
+
+
+def _cmd_ui(*, port: int, workspace: Path | None, data_dir: Path) -> int:
+    import time
+
+    from cagebounty.ui.server import LocalUiServer
+
+    ws_dir = (data_dir / "workspace") if workspace is None else workspace
+    try:
+        server = LocalUiServer(data_dir=data_dir, workspace_dir=ws_dir, port=port)
+        server.start()
+    except (OSError, ValueError) as exc:
+        print(f"Error starting local UI: {sanitize_untrusted_text(exc)}", file=sys.stderr)
+        return 2
+
+    print(f"CageBounty local UI listening on {server.url} (127.0.0.1 only)")
+    print(f"Workspace : {ws_dir}")
+    print(f"Data dir  : {data_dir}")
+    print("Press Ctrl+C to stop.")
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nStopping CageBounty local UI.")
+    finally:
+        server.stop()
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover

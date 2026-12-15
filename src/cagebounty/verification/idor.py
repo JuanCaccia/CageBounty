@@ -61,7 +61,10 @@ def _decode_utf8_text(body_bytes: bytes | None) -> str:
         raise _TextContractError("invalid_utf8") from exc
 
 
-def _parse_json_object(body_bytes: bytes | None) -> tuple[dict[str, Any], str]:
+JsonDocument = dict[str, Any] | list[Any]
+
+
+def _parse_json_document(body_bytes: bytes | None) -> tuple[JsonDocument, str]:
     if body_bytes is None:
         raise _JsonContractError("missing_body")
     try:
@@ -76,8 +79,8 @@ def _parse_json_object(body_bytes: bytes | None) -> tuple[dict[str, Any], str]:
         )
     except (_JsonContractError, json.JSONDecodeError, RecursionError) as exc:
         raise _JsonContractError("invalid_json") from exc
-    if not isinstance(parsed, dict):
-        raise _JsonContractError("json_root_not_object")
+    if not isinstance(parsed, (dict, list)):
+        raise _JsonContractError("json_root_not_object_or_array")
     return parsed, text
 
 
@@ -104,7 +107,7 @@ def _extract_value_at_path(
 
 
 def _has_explicit_empty_value_at_path(
-    data: dict[str, Any],
+    data: JsonDocument,
     path: tuple[JsonPathSegment, ...],
 ) -> bool:
     """Return True only if path exists in JSON and its value is explicitly null, [], or {}."""
@@ -115,7 +118,7 @@ def _has_explicit_empty_value_at_path(
 
 
 def _extract_string_at_path(
-    data: dict[str, Any],
+    data: Any,
     path: tuple[JsonPathSegment, ...],
     *,
     allow_int_coercion: bool = False,
@@ -128,6 +131,34 @@ def _extract_string_at_path(
     if allow_int_coercion and type(value) is int:
         return str(value)
     return None
+
+
+def _resolve_target_node(
+    data: JsonDocument,
+    contract: FixtureContract,
+    expected_resource_id: str,
+) -> Any:
+    """Resolve the node from which marker/id paths are read (supports array_lookup_id_field)."""
+    if contract.array_lookup_id_field is None:
+        return data
+    container: Any = (
+        data
+        if contract.array_lookup_path is None
+        else _extract_value_at_path(data, contract.array_lookup_path)
+    )
+    if not isinstance(container, list):
+        return _MISSING
+    id_field_path: tuple[JsonPathSegment, ...] = (contract.array_lookup_id_field,)
+    matches = [
+        elem
+        for elem in container
+        if isinstance(elem, dict)
+        and _extract_string_at_path(elem, id_field_path, allow_int_coercion=True)
+        == expected_resource_id
+    ]
+    if len(matches) != 1:
+        return _MISSING
+    return matches[0]
 
 
 def _contains_marker_in_decoded_json(node: Any, marker: str) -> bool:
@@ -152,7 +183,7 @@ def _marker_present_anywhere(
     *,
     marker: str,
     raw_text: str,
-    parsed_json: dict[str, Any] | None,
+    parsed_json: JsonDocument | None,
     record: EvidenceRecord,
 ) -> bool:
     if marker in raw_text:
@@ -162,12 +193,34 @@ def _marker_present_anywhere(
     return any(marker in val for val in record.response_headers_redacted.values())
 
 
-def _has_expected_content_type(record: EvidenceRecord, contract: FixtureContract) -> bool:
+def _extract_media_type(record: EvidenceRecord) -> str | None:
     content_type = record.response_headers_redacted.get("content-type", "")
     if "," in content_type:
-        return False
+        return None
     media_type = content_type.split(";", 1)[0].strip().lower()
-    return media_type == contract.expected_content_type_prefix
+    return media_type or None
+
+
+def _is_json_media_type(media_type: str | None) -> bool:
+    return media_type == "application/json" or (
+        media_type is not None and media_type.endswith("+json")
+    )
+
+
+def _has_expected_content_type(
+    record: EvidenceRecord,
+    contract: FixtureContract,
+    *,
+    is_error_response: bool = False,
+) -> bool:
+    media_type = _extract_media_type(record)
+    if media_type is None:
+        return False
+    if media_type == contract.expected_content_type_prefix:
+        return True
+    if is_error_response and contract.error_content_type_prefixes is not None:
+        return media_type in contract.error_content_type_prefixes
+    return False
 
 
 def _resource_id_for_control(test_case: TestCase, control_type: ControlType) -> str:
@@ -330,7 +383,10 @@ class IdorVerifier:
             )
 
         # 6. Evaluate cross-identity observation (A -> B's resource).
-        if not _has_expected_content_type(cross.record, contract):
+        is_cross_error_status = cross.record.response_status in contract.disproven_expected_statuses
+        if not _has_expected_content_type(
+            cross.record, contract, is_error_response=is_cross_error_status
+        ):
             return _result(
                 VerdictStatus.UNRESOLVED,
                 "IDOR-UNRESOLVED-CROSS-CONTENT-TYPE",
@@ -346,8 +402,38 @@ class IdorVerifier:
                 contract=contract,
             )
 
+        cross_media = _extract_media_type(cross.record)
+        cross_is_non_json_error = is_cross_error_status and not _is_json_media_type(cross_media)
+        if cross_is_non_json_error:
+            try:
+                cross_text = _decode_utf8_text(cross.body_bytes)
+            except _TextContractError:
+                return _result(
+                    VerdictStatus.UNRESOLVED,
+                    "IDOR-UNRESOLVED-CROSS-MALFORMED",
+                    "CROSS_IDENTITY_INVALID_UTF8",
+                )
+            if _marker_present_anywhere(
+                marker=test_case.marker_b,
+                raw_text=cross_text,
+                parsed_json=None,
+                record=cross.record,
+            ):
+                return _result(
+                    VerdictStatus.UNRESOLVED,
+                    "IDOR-UNRESOLVED-OFF-CONTRACT-MARKER",
+                    "MARKER_B_OBSERVED_OUTSIDE_CONTRACT_FIELD",
+                )
+            return _result(
+                VerdictStatus.DISPROVEN,
+                "IDOR-DISPROVEN-001",
+                "POSITIVE_CONTROL_VALID",
+                "NEGATIVE_CONTROL_VALID",
+                "CROSS_IDENTITY_DENIED_WITHOUT_MARKER_B",
+            )
+
         try:
-            cross_json, cross_text = _parse_json_object(cross.body_bytes)
+            cross_json, cross_text = _parse_json_document(cross.body_bytes)
         except _JsonContractError:
             return _result(
                 VerdictStatus.UNRESOLVED,
@@ -355,12 +441,21 @@ class IdorVerifier:
                 "CROSS_IDENTITY_MALFORMED_JSON",
             )
 
-        extracted_marker = _extract_string_at_path(cross_json, contract.marker_json_path)
+        target_node = _resolve_target_node(cross_json, contract, test_case.resource_b_id)
+        extracted_marker = (
+            None
+            if target_node is _MISSING
+            else _extract_string_at_path(target_node, contract.marker_json_path)
+        )
         extracted_id = (
-            _extract_string_at_path(
-                cross_json,
-                contract.resource_id_json_path,
-                allow_int_coercion=True,
+            (
+                None
+                if target_node is _MISSING
+                else _extract_string_at_path(
+                    target_node,
+                    contract.resource_id_json_path,
+                    allow_int_coercion=True,
+                )
             )
             if contract.resource_id_json_path is not None
             else test_case.resource_b_id
@@ -398,7 +493,7 @@ class IdorVerifier:
             )
 
         if (
-            cross.record.response_status in contract.disproven_expected_statuses
+            is_cross_error_status
             and extracted_marker != test_case.marker_b
         ):
             return _result(
@@ -410,10 +505,17 @@ class IdorVerifier:
             )
 
         if (
-            contract.disproven_empty_json_path is not None
-            and cross.record.response_status is not None
+            cross.record.response_status is not None
             and 200 <= cross.record.response_status < 300
-            and _has_explicit_empty_value_at_path(cross_json, contract.disproven_empty_json_path)
+            and (
+                (contract.disproven_empty_root_array and cross_json == [])
+                or (
+                    contract.disproven_empty_json_path is not None
+                    and _has_explicit_empty_value_at_path(
+                        cross_json, contract.disproven_empty_json_path
+                    )
+                )
+            )
         ):
             return _result(
                 VerdictStatus.DISPROVEN,
@@ -502,7 +604,7 @@ class IdorVerifier:
     ) -> bool:
         if item.record.response_status != contract.positive_expected_status:
             return False
-        if not _has_expected_content_type(item.record, contract):
+        if not _has_expected_content_type(item.record, contract, is_error_response=False):
             return False
         if contract.response_mode == "text_exact":
             try:
@@ -519,15 +621,18 @@ class IdorVerifier:
             )
 
         try:
-            parsed, _ = _parse_json_object(item.body_bytes)
+            parsed, _ = _parse_json_document(item.body_bytes)
         except _JsonContractError:
             return False
-        marker = _extract_string_at_path(parsed, contract.marker_json_path)
+        target_node = _resolve_target_node(parsed, contract, test_case.resource_a_id)
+        if target_node is _MISSING:
+            return False
+        marker = _extract_string_at_path(target_node, contract.marker_json_path)
         if marker != test_case.marker_a:
             return False
         if contract.resource_id_json_path is not None:
             resource_id = _extract_string_at_path(
-                parsed,
+                target_node,
                 contract.resource_id_json_path,
                 allow_int_coercion=True,
             )
@@ -543,15 +648,24 @@ class IdorVerifier:
         is_expected_4xx = status in contract.negative_expected_statuses
         is_soft_2xx_candidate = (
             contract.response_mode == "json_path"
-            and contract.negative_empty_json_path is not None
+            and (
+                contract.negative_empty_json_path is not None
+                or contract.negative_empty_root_array
+            )
             and status is not None
             and 200 <= status < 300
         )
         if not (is_expected_4xx or is_soft_2xx_candidate):
             return False
-        if not _has_expected_content_type(item.record, contract):
+        if not _has_expected_content_type(
+            item.record, contract, is_error_response=is_expected_4xx
+        ):
             return False
-        if contract.response_mode == "text_exact":
+        neg_media = _extract_media_type(item.record)
+        treat_as_text = contract.response_mode == "text_exact" or (
+            is_expected_4xx and not _is_json_media_type(neg_media)
+        )
+        if treat_as_text:
             try:
                 raw_text = _decode_utf8_text(item.body_bytes)
             except _TextContractError:
@@ -571,7 +685,7 @@ class IdorVerifier:
             )
 
         try:
-            parsed, raw_text = _parse_json_object(item.body_bytes)
+            parsed, raw_text = _parse_json_document(item.body_bytes)
         except _JsonContractError:
             return False
         if _marker_present_anywhere(
@@ -589,6 +703,245 @@ class IdorVerifier:
         ):
             return False
         if is_soft_2xx_candidate and not is_expected_4xx:
-            assert contract.negative_empty_json_path is not None
-            return _has_explicit_empty_value_at_path(parsed, contract.negative_empty_json_path)
+            if contract.negative_empty_root_array and parsed == []:
+                return True
+            if contract.negative_empty_json_path is not None:
+                return _has_explicit_empty_value_at_path(parsed, contract.negative_empty_json_path)
+            return False
         return True
+
+
+def _describe_json_shape(node: Any, *, depth: int = 0) -> str:
+    """Describe JSON structure (keys and types ONLY — never values or PII)."""
+    if node is None:
+        return "null"
+    if isinstance(node, bool):
+        return "bool"
+    if isinstance(node, int):
+        return "int"
+    if isinstance(node, float):
+        return "float"
+    if isinstance(node, str):
+        return "str"
+    if isinstance(node, list):
+        if not node:
+            return "array(len=0)"
+        if depth >= 2:
+            return f"array(len={len(node)})"
+        item_shape = _describe_json_shape(node[0], depth=depth + 1)
+        return f"array(len={len(node)}, item0={item_shape})"
+    if isinstance(node, dict):
+        if not node:
+            return "object{}"
+        if depth >= 2:
+            return f"object(keys={len(node)})"
+        items: list[str] = []
+        keys = sorted(str(k) for k in node)
+        for k in keys[:12]:
+            items.append(f"{k}:{_describe_json_shape(node[k], depth=depth + 1)}")
+        suffix = ", ..." if len(keys) > 12 else ""
+        return "object{" + ", ".join(items) + suffix + "}"
+    return type(node).__name__
+
+
+def summarize_json_structure(body_bytes: bytes | None) -> str:
+    """Return a value-free structural summary of a response body for CLI diagnostics."""
+    if body_bytes is None:
+        return "no_body"
+    if not body_bytes:
+        return "empty_body"
+    try:
+        parsed, _ = _parse_json_document(body_bytes)
+    except _JsonContractError:
+        return f"non_json(bytes={len(body_bytes)})"
+    return _describe_json_shape(parsed, depth=0)
+
+
+@dataclass(frozen=True, slots=True)
+class ControlDiagnostic:
+    """Safe, value-free diagnostic explanation for an UNRESOLVED verification control."""
+
+    control_type: str
+    status: int | None
+    content_type: str | None
+    json_structure: str
+    cause: str
+    suggestion: str | None = None
+
+
+def _suggest_for_negative(
+    item: EvidenceItem,
+    contract: FixtureContract,
+) -> tuple[str, str | None]:
+    status = item.record.response_status
+    media = _extract_media_type(item.record)
+    if status is not None and 400 <= status <= 499:
+        if status not in contract.negative_expected_statuses:
+            existing = ",".join(
+                str(s) for s in sorted({*contract.negative_expected_statuses, status})
+            )
+            return (
+                f"status {status} not in negative_expected_statuses "
+                f"{list(contract.negative_expected_statuses)}",
+                f"consider --negative-statuses {existing}",
+            )
+        if not _has_expected_content_type(item.record, contract, is_error_response=True):
+            hint = f"consider --error-content-types {media}" if media else None
+            return (
+                f"content-type {media!r} did not match expected "
+                f"{contract.expected_content_type_prefix!r}",
+                hint,
+            )
+        return (
+            "negative control leaked a synthetic marker or had malformed body",
+            "verify target error payload does not echo marker_a/marker_b",
+        )
+    if status is not None and 200 <= status < 300:
+        try:
+            parsed, _ = _parse_json_document(item.body_bytes)
+        except _JsonContractError:
+            return (
+                f"soft-404 status {status} returned non-JSON or malformed body",
+                None,
+            )
+        if parsed == [] and not contract.negative_empty_root_array:
+            return (
+                f"status {status} returned empty root JSON array []",
+                "consider --negative-empty-root-array",
+            )
+        if isinstance(parsed, dict):
+            empty_keys = [
+                k for k, v in sorted(parsed.items()) if v is None or v == [] or v == {}
+            ]
+            if empty_keys and contract.negative_empty_json_path is None:
+                return (
+                    f"status {status} returned soft-404 JSON with empty key(s) {empty_keys}",
+                    f"consider --negative-empty-json-path {empty_keys[0]}",
+                )
+        return (
+            f"status {status} is 2xx instead of expected 4xx "
+            f"{list(contract.negative_expected_statuses)}",
+            "confirm negative_resource_id does not exist or configure --negative-empty-json-path",
+        )
+    return (
+        f"unexpected status {status} (expected {list(contract.negative_expected_statuses)})",
+        None,
+    )
+
+
+def diagnose_unresolved_run(
+    test_case: TestCase,
+    evidence_items: Sequence[EvidenceItem],
+    verdict: VerdictResult,
+) -> tuple[ControlDiagnostic, ...]:
+    """Generate safe, value-free diagnostics for an UNRESOLVED VerdictResult."""
+    if verdict.status is not VerdictStatus.UNRESOLVED:
+        return ()
+    by_control = {item.record.control_type: item for item in evidence_items}
+    contract = test_case.fixture_contract
+    diagnostics: list[ControlDiagnostic] = []
+
+    if verdict.rule_id == "IDOR-UNRESOLVED-POSITIVE-CONTROL":
+        pos = by_control.get(ControlType.POSITIVE)
+        if pos is not None:
+            status = pos.record.response_status
+            media = _extract_media_type(pos.record)
+            if status != contract.positive_expected_status:
+                cause = (
+                    f"status {status} != positive_expected_status "
+                    f"{contract.positive_expected_status}"
+                )
+                suggestion = (
+                    "check runtime credentials / auth_profile / extra_headers"
+                    if status in (401, 403)
+                    else None
+                )
+            elif not _has_expected_content_type(pos.record, contract):
+                cause = (
+                    f"content-type {media!r} != expected {contract.expected_content_type_prefix!r}"
+                )
+                suggestion = f"consider --expected-content-type {media}" if media else None
+            else:
+                cause = (
+                    f"marker_a or resource_a_id did not match contract path "
+                    f"{list(contract.marker_json_path)}"
+                )
+                suggestion = (
+                    "check --marker-json-path / --resource-id-json-path against JSON structure"
+                )
+            diagnostics.append(
+                ControlDiagnostic(
+                    control_type=ControlType.POSITIVE.value,
+                    status=status,
+                    content_type=media,
+                    json_structure=summarize_json_structure(pos.body_bytes),
+                    cause=cause,
+                    suggestion=suggestion,
+                )
+            )
+    elif verdict.rule_id == "IDOR-UNRESOLVED-NEGATIVE-CONTROL":
+        neg = by_control.get(ControlType.NEGATIVE)
+        if neg is not None:
+            cause, suggestion = _suggest_for_negative(neg, contract)
+            diagnostics.append(
+                ControlDiagnostic(
+                    control_type=ControlType.NEGATIVE.value,
+                    status=neg.record.response_status,
+                    content_type=_extract_media_type(neg.record),
+                    json_structure=summarize_json_structure(neg.body_bytes),
+                    cause=cause,
+                    suggestion=suggestion,
+                )
+            )
+    elif verdict.rule_id in (
+        "IDOR-UNRESOLVED-CROSS-CONTENT-TYPE",
+        "IDOR-UNRESOLVED-CROSS-MALFORMED",
+        "IDOR-UNRESOLVED-INCONCLUSIVE",
+        "IDOR-UNRESOLVED-RESOURCE-ID-MISMATCH",
+        "IDOR-UNRESOLVED-OFF-CONTRACT-MARKER",
+    ):
+        cross = by_control.get(ControlType.CROSS_IDENTITY)
+        if cross is not None:
+            status = cross.record.response_status
+            media = _extract_media_type(cross.record)
+            suggestion = None
+            if verdict.rule_id == "IDOR-UNRESOLVED-CROSS-CONTENT-TYPE":
+                cause = (
+                    f"content-type {media!r} did not match "
+                    f"{contract.expected_content_type_prefix!r}"
+                )
+                if status is not None and 400 <= status <= 499 and media:
+                    suggestion = f"consider --error-content-types {media}"
+            elif verdict.rule_id == "IDOR-UNRESOLVED-OFF-CONTRACT-MARKER":
+                cause = "marker_b appeared outside the declared marker_json_path"
+                suggestion = "inspect JSON structure and adjust --marker-json-path if intended"
+            elif verdict.rule_id == "IDOR-UNRESOLVED-RESOURCE-ID-MISMATCH":
+                cause = "marker_b matched, but resource_id_json_path did not equal resource_b_id"
+                suggestion = "check --resource-id-json-path or set --resource-id-json-path none"
+            elif status is not None and 400 <= status <= 499:
+                existing = ",".join(
+                    str(s) for s in sorted({*contract.disproven_expected_statuses, status})
+                )
+                cause = (
+                    f"status {status} not in disproven_expected_statuses "
+                    f"{list(contract.disproven_expected_statuses)}"
+                )
+                suggestion = f"consider --disproven-statuses {existing}"
+            else:
+                cause = f"status {status} neither confirmed marker_b nor matched denial contract"
+                suggestion = (
+                    "check --disproven-empty-json-path / --disproven-empty-root-array "
+                    "if target returns empty 2xx on denial"
+                )
+            diagnostics.append(
+                ControlDiagnostic(
+                    control_type=ControlType.CROSS_IDENTITY.value,
+                    status=status,
+                    content_type=media,
+                    json_structure=summarize_json_structure(cross.body_bytes),
+                    cause=cause,
+                    suggestion=suggestion,
+                )
+            )
+    return tuple(diagnostics)
+

@@ -162,6 +162,17 @@ class DraftCandidate(BaseModel):
     notes: tuple[str, ...] = ()
 
 
+class SkippedEntrySummary(BaseModel):
+    """Redacted diagnostic record explaining why a capture entry was skipped (zero secrets)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    entry_index: int = Field(ge=1)
+    method: str = Field(min_length=1, max_length=16)
+    path_redacted: str = Field(min_length=1, max_length=256)
+    reason: str = Field(min_length=1, max_length=64)
+
+
 class CaptureDraftReport(BaseModel):
     """Read-only draft generation summary from an offline HAR or Burp XML capture."""
 
@@ -172,6 +183,8 @@ class CaptureDraftReport(BaseModel):
     source_digest: str = Field(min_length=64, max_length=64)
     entries_inspected: int = Field(ge=0)
     skipped_count: int = Field(ge=0)
+    skip_reasons: dict[str, int] = Field(default_factory=dict)
+    skipped_entries: tuple[SkippedEntrySummary, ...] = ()
     truncated: bool = False
     drafts: tuple[DraftCandidate, ...] = ()
     live_testing_enabled: Literal[False] = False
@@ -668,18 +681,45 @@ def import_capture_drafts(
     drafts: list[DraftCandidate] = []
     seen_signatures: set[tuple[str, str, tuple[str, ...], str]] = set()
     skipped = 0
+    skip_reasons: dict[str, int] = {}
+    skipped_entries: list[SkippedEntrySummary] = []
 
-    for ex in exchanges:
-        if ex.method not in ("GET", "POST"):
-            skipped += 1
-            continue
+    def _record_skip(
+        entry_idx: int,
+        method: str,
+        raw_path: str,
+        reason: str,
+        entry_redactor: Redactor | None = None,
+    ) -> None:
+        nonlocal skipped
+        skipped += 1
+        skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+        safe_method = sanitize_untrusted_text(method or "UNKNOWN")[:16] or "UNKNOWN"
+        clean_path = raw_path or "/"
+        if entry_redactor is not None:
+            clean_path = entry_redactor.redact_text(clean_path)
+        clean_path = sanitize_untrusted_text(clean_path)[:256] or "/"
+        skipped_entries.append(
+            SkippedEntrySummary(
+                entry_index=entry_idx,
+                method=safe_method,
+                path_redacted=clean_path,
+                reason=reason,
+            )
+        )
+
+    for entry_idx, ex in enumerate(exchanges, start=1):
         parsed_url = urlsplit(ex.url)
+        raw_path_only = parsed_url.path or "/"
+        if ex.method not in ("GET", "POST"):
+            _record_skip(entry_idx, ex.method, raw_path_only, "unsupported_method")
+            continue
         if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
-            skipped += 1
+            _record_skip(entry_idx, ex.method, raw_path_only, "invalid_url")
             continue
         lower_path = parsed_url.path.lower()
         if any(lower_path.endswith(ext) for ext in _STATIC_EXTENSIONS):
-            skipped += 1
+            _record_skip(entry_idx, ex.method, raw_path_only, "static_asset")
             continue
 
         auth_scheme, auth_header, auth_cookie, secrets_found = _detect_auth_and_secrets(
@@ -728,13 +768,13 @@ def import_capture_drafts(
                     param_location = "path"
 
         if param_location is None or observed_id is None:
-            skipped += 1
+            _record_skip(entry_idx, ex.method, raw_path_only, "no_resource_id_parameter", redactor)
             continue
 
         try:
             validate_path_template(path_template)
         except ValueError:
-            skipped += 1
+            _record_skip(entry_idx, ex.method, raw_path_only, "invalid_path_template", redactor)
             continue
 
         sig = (
@@ -744,7 +784,7 @@ def import_capture_drafts(
             param_location,
         )
         if sig in seen_signatures:
-            skipped += 1
+            _record_skip(entry_idx, ex.method, path_template, "duplicate_signature", redactor)
             continue
         seen_signatures.add(sig)
 
@@ -793,13 +833,17 @@ def import_capture_drafts(
                 schema_version=2,
             )
         except ValueError:
-            skipped += 1
+            _record_skip(
+                entry_idx, ex.method, path_template, "contract_validation_error", redactor
+            )
             continue
 
         # Belt-and-suspenders verification: ensure no captured secret survived in the draft JSON.
         draft_serialized = json.dumps(tc.model_dump(mode="json"))
         if redactor.redact_text(draft_serialized) != draft_serialized:
-            skipped += 1
+            _record_skip(
+                entry_idx, ex.method, path_template, "secret_redaction_collision", redactor
+            )
             continue
 
         drafts.append(
@@ -820,13 +864,15 @@ def import_capture_drafts(
         source_digest=source_digest,
         entries_inspected=len(exchanges),
         skipped_count=skipped,
+        skip_reasons=dict(sorted(skip_reasons.items())),
+        skipped_entries=tuple(skipped_entries),
         truncated=truncated,
         drafts=tuple(drafts),
         live_testing_enabled=False,
     )
 
 
-def render_capture_draft_text(report: CaptureDraftReport) -> str:
+def render_capture_draft_text(report: CaptureDraftReport, *, verbose: bool = False) -> str:
     lines = [
         f"Capture Format       : {report.source_format}",
         f"Source Digest        : {report.source_digest}",
@@ -834,12 +880,22 @@ def render_capture_draft_text(report: CaptureDraftReport) -> str:
         f"Draft Candidates     : {len(report.drafts)} (skipped={report.skipped_count})",
         f"Live testing enabled : {report.live_testing_enabled}",
     ]
+    if report.skip_reasons:
+        breakdown = ", ".join(f"{k}={v}" for k, v in sorted(report.skip_reasons.items()))
+        lines.append(f"Skip Breakdown       : {breakdown}")
     for idx, d in enumerate(report.drafts, start=1):
         lines.append(
             f"  [{idx}] {d.draft_id} | {d.observed_method} {d.observed_path_template} "
             f"| param={d.parameter_location} auth={d.detected_auth_scheme} "
             f"origin={d.observed_origin}"
         )
+    if verbose and report.skipped_entries:
+        lines.append("Skipped Entries:")
+        for item in report.skipped_entries:
+            lines.append(
+                f"  [#{item.entry_index}] {item.method:<6} {item.path_redacted} "
+                f"-> {item.reason}"
+            )
     return "\n".join(lines) + "\n"
 
 

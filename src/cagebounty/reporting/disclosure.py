@@ -83,13 +83,18 @@ def render_disclosure_markdown_report(
             ]
         )
 
+    target_label = (
+        "authorized live target"
+        if bundle.test_case.target_mode == "live"
+        else "controlled local fixture"
+    )
     lines.extend(
         [
             "- **Vulnerability Class:** `Broken Access Control / IDOR`",
             f"- **Deterministic Verdict:** `{_md_cell(conclusion['status'])}` "
             f"(Rule: `{_md_cell(conclusion['rule_id'])}`)",
             f"- **Reason Codes:** `{_md_cell(', '.join(conclusion['reason_codes']))}`",
-            f"- **Target Origin:** `{_md_cell(scope['target_origin'])}` (controlled local fixture)",
+            f"- **Target Origin:** `{_md_cell(scope['target_origin'])}` ({target_label})",
             f"- **Run ID:** `{_md_cell(run['id'])}` (State: `{_md_cell(run['state'])}`)",
             f"- **Config Digest (SHA-256):** `{_md_cell(run['config_digest'])}`",
             f"- **Identity References (runtime-only, never persisted):** "
@@ -142,6 +147,29 @@ def render_disclosure_markdown_report(
                     )
                 )
         lines.append("")
+
+    curl_commands = data["reproducibility"].get("curl_commands", [])
+    if curl_commands:
+        lines.extend(
+            [
+                "### Redacted `curl` Reproduction (Triage-Ready)",
+                "",
+                "```bash",
+                f"export {scope['identity_a_ref']}=<token-for-identity-a>",
+            ]
+        )
+        if bundle.test_case.auth_profile.csrf_token_ref is not None:
+            lines.append(
+                f"export {bundle.test_case.auth_profile.csrf_token_ref}=<csrf-token-for-identity-a>"
+            )
+        for c_env in sorted(set(bundle.test_case.auth_profile.extra_cookie_refs.values())):
+            if c_env != bundle.test_case.auth_profile.csrf_token_ref:
+                lines.append(f"export {c_env}=<auxiliary-cookie-value>")
+        lines.append("")
+        for entry in curl_commands:
+            lines.append(f"# {entry['control']}")
+            lines.append(entry["command"])
+        lines.extend(["```", ""])
 
     lines.extend(
         [

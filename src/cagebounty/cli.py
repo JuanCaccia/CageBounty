@@ -39,6 +39,7 @@ from cagebounty.config.loader import (
     load_test_case,
     load_test_suite,
 )
+from cagebounty.config.schema import TestCase
 from cagebounty.evidence.hashing import INTEGRITY_LIMITATION_NOTE
 from cagebounty.evidence.models import RunState
 from cagebounty.evidence.store import (
@@ -83,6 +84,7 @@ from cagebounty.reporting.json_report import render_json_report
 from cagebounty.reporting.markdown import render_markdown_report
 from cagebounty.transport.httpx_transport import HttpxTransport
 from cagebounty.transport.interface import TransportLimits
+from cagebounty.verification.idor import diagnose_unresolved_run, summarize_json_structure
 from cagebounty.verification.verdicts import VerdictStatus
 from cagebounty.workflow.live_runner import (
     execute_live_session,
@@ -567,6 +569,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional summary output file path (prints to stdout when omitted).",
     )
     p_draft.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Include per-entry redacted skip reasons in text output.",
+    )
+    p_draft.add_argument(
         "--force",
         action="store_true",
         help="Overwrite existing files in --output-dir or --output.",
@@ -833,7 +840,12 @@ def _cmd_validate(config_path: Path) -> int:
     return 0
 
 
-def _print_run_summary(result: RunExecutionResult, *, data_dir: Path) -> None:
+def _print_run_summary(
+    result: RunExecutionResult,
+    *,
+    data_dir: Path,
+    test_case: TestCase | None = None,
+) -> None:
     print(f"Run ID        : {result.run.id}")
     print(f"State         : {result.run.state.value}")
     print(f"Verdict       : {result.verdict.status.value}")
@@ -850,6 +862,17 @@ def _print_run_summary(result: RunExecutionResult, *, data_dir: Path) -> None:
             f"status={status_display:<5} duration={rec.duration_ms}ms "
             f"digest={rec.record_digest[:16]}..."
         )
+    if test_case is not None and result.verdict.status is VerdictStatus.UNRESOLVED:
+        diags = diagnose_unresolved_run(test_case, result.evidence_items, result.verdict)
+        for diag in diags:
+            ct_display = diag.content_type or "none"
+            print(
+                f"Diagnostics   : {diag.control_type} status={diag.status} "
+                f"ct={ct_display} shape={sanitize_untrusted_text(diag.json_structure)}"
+            )
+            print(f"Cause         : {sanitize_untrusted_text(diag.cause)}")
+            if diag.suggestion:
+                print(f"Suggestion    : {sanitize_untrusted_text(diag.suggestion)}")
 
 
 def _cmd_run(
@@ -959,7 +982,7 @@ def _cmd_run(
             print(f"Error: unable to persist or execute run: {safe_msg}", file=sys.stderr)
             return 2
 
-    _print_run_summary(result, data_dir=data_dir)
+    _print_run_summary(result, data_dir=data_dir, test_case=test_case)
     if result.run.state in (RunState.FAILED, RunState.REJECTED_BY_POLICY):
         return 2
     if result.run.state is RunState.INCOMPLETE:
@@ -1116,6 +1139,8 @@ def _cmd_inspect(raw_run_id: str, *, data_dir: Path) -> int:
         print(f"  Duration         : {rec.duration_ms} ms")
         print(f"  Request Headers  : {req_hdrs_text}")
         print(f"  Response Headers : {resp_hdrs_text}")
+        body_shape = sanitize_untrusted_text(summarize_json_structure(item.body_bytes))
+        print(f"  Body Structure   : {body_shape}")
         print(f"  Body Digest      : {rec.response_body_digest or 'None'}")
         print(f"  Record Digest    : {rec.record_digest}")
         reason_suffix = (
@@ -1125,6 +1150,18 @@ def _cmd_inspect(raw_run_id: str, *, data_dir: Path) -> int:
         if rec.transport_error is not None:
             safe_err = sanitize_untrusted_text(redactor.redact_text(rec.transport_error))
             print(f"  Transport Error  : {safe_err}")
+
+    if effective.status is VerdictStatus.UNRESOLVED:
+        diags = diagnose_unresolved_run(bundle.test_case, bundle.evidence_items, effective)
+        for diag in diags:
+            ct_display = diag.content_type or "none"
+            print(
+                f"\nDiagnostics ({diag.control_type}): status={diag.status} "
+                f"ct={ct_display} shape={sanitize_untrusted_text(diag.json_structure)}"
+            )
+            print(f"  Cause      : {sanitize_untrusted_text(diag.cause)}")
+            if diag.suggestion:
+                print(f"  Suggestion : {sanitize_untrusted_text(diag.suggestion)}")
 
     return 0 if integrity.all_valid else 1
 
@@ -1319,6 +1356,7 @@ def _cmd_draft_from_capture(
     fmt: str,
     output: Path | None,
     force: bool,
+    verbose: bool = False,
 ) -> int:
     if output is not None:
         if output.is_symlink():
@@ -1368,7 +1406,7 @@ def _cmd_draft_from_capture(
     rendered = (
         render_capture_draft_json(report)
         if fmt == "json"
-        else render_capture_draft_text(report)
+        else render_capture_draft_text(report, verbose=verbose)
     )
     if output is not None:
         try:
@@ -1628,7 +1666,7 @@ def _cmd_run_live(
         print(f"Audit Log       : {outcome.audit_log_path}")
         return 0
 
-    _print_run_summary(outcome.execution_result, data_dir=data_dir)
+    _print_run_summary(outcome.execution_result, data_dir=data_dir, test_case=test_case)
     print(f"Audit Log     : {outcome.audit_log_path}")
     return exit_code_for_live_outcome(outcome)
 
@@ -1710,6 +1748,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fmt=args.format,
             output=args.output,
             force=args.force,
+            verbose=args.verbose,
         )
     if args.command == "compare":
         return _cmd_compare(

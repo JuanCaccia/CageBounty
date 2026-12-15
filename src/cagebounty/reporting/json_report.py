@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import json
+import shlex
 from typing import Any
 
 from cagebounty.ai.interface import SafeAdvisoryReport
+from cagebounty.config.schema import (
+    TestCase,
+    render_canonical_url,
+    render_request_body_bytes,
+)
 from cagebounty.evidence.hashing import INTEGRITY_LIMITATION_NOTE
+from cagebounty.evidence.models import ControlType
 from cagebounty.evidence.store import (
     RunIntegrityReport,
     StoredRunBundle,
@@ -184,12 +191,78 @@ def build_report_payload(
                 f"export {tc.identity_a_ref}=<synthetic-token-a>",
                 f"export {tc.identity_b_ref}=<synthetic-token-b>",
                 "cagebounty validate --config <test-case.json>",
-                f"cagebounty run --config <test-case.json> --authorized-port {tc.target_port}",
+                (
+                    "cagebounty run-live --config <test-case.json> "
+                    "--program-policy <policy.json>"
+                    if tc.target_mode == "live"
+                    else (
+                        "cagebounty run --config <test-case.json> "
+                        f"--authorized-port {tc.target_port}"
+                    )
+                ),
                 f"cagebounty verify --run-id {run.id}",
-            ]
+            ],
+            "curl_commands": build_redacted_curl_commands(tc),
         },
         "disclaimer": REPORT_DISCLAIMER,
     }
+
+
+def build_redacted_curl_commands(test_case: TestCase) -> list[dict[str, str]]:
+    """Build shell-safe, secret-free curl reproduction commands for all three controls."""
+    method = test_case.allowed_methods[0]
+    profile = test_case.auth_profile
+    control_specs = (
+        (ControlType.POSITIVE.value, test_case.resource_a_id),
+        (ControlType.NEGATIVE.value, test_case.negative_resource_id),
+        (ControlType.CROSS_IDENTITY.value, test_case.resource_b_id),
+    )
+
+    header_flags: list[str] = [
+        f"-H {shlex.quote(f'Accept: {test_case.fixture_contract.expected_content_type_prefix}')}"
+    ]
+    for h_name, h_val in sorted(test_case.extra_headers.items()):
+        header_flags.append(f"-H {shlex.quote(f'{h_name}: {h_val}')}")
+
+    if profile.scheme == "bearer":
+        header_flags.append(f'-H "Authorization: Bearer ${{{test_case.identity_a_ref}}}"')
+    elif profile.scheme == "header" and profile.header_name is not None:
+        header_flags.append(f'-H "{profile.header_name}: ${{{test_case.identity_a_ref}}}"')
+
+    cookie_parts: list[str] = []
+    if profile.scheme == "cookie" and profile.cookie_name is not None:
+        cookie_parts.append(f"{profile.cookie_name}=${{{test_case.identity_a_ref}}}")
+    for c_name, env_ref in sorted(profile.extra_cookie_refs.items()):
+        cookie_parts.append(f"{c_name}=${{{env_ref}}}")
+    for c_name, c_val in sorted(profile.static_cookies.items()):
+        cookie_parts.append(f"{c_name}={c_val}")
+    if cookie_parts:
+        cookie_parts.sort()
+        header_flags.append(f'-H "Cookie: {"; ".join(cookie_parts)}"')
+
+    if profile.csrf_header_name is not None and profile.csrf_token_ref is not None:
+        header_flags.append(
+            f'-H "{profile.csrf_header_name}: ${{{profile.csrf_token_ref}}}"'
+        )
+
+    commands: list[dict[str, str]] = []
+    for control_name, rid in control_specs:
+        url = render_canonical_url(
+            test_case.target_origin,
+            test_case.resource_path_template,
+            test_case.query_template,
+            rid,
+        )
+        parts = ["curl", "-i", "-X", method, *header_flags]
+        if test_case.request_body_template is not None:
+            body_str = render_request_body_bytes(
+                test_case.request_body_template, rid
+            ).decode("utf-8")
+            parts.append("-H 'Content-Type: application/json'")
+            parts.append(f"--data-raw {shlex.quote(body_str)}")
+        parts.append(shlex.quote(url))
+        commands.append({"control": control_name, "command": " ".join(parts)})
+    return commands
 
 
 def render_json_report(

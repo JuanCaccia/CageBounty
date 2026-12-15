@@ -2,10 +2,11 @@
 
 Evidence-first, local-first security research assistant focused on deterministic Broken Access Control / IDOR verification against a bundled local mock target.
 
-> Status: Phases 0–9 (9.1–9.5) complete & verified (298 automated tests passing, `ruff` + `mypy --strict` clean; **Phases 6, 7 & 8 manually verified end-to-end** against VAmPI over Cloudflare Quick Tunnel and OWASP Juice Shop; **Phase 9** adds real-world auth/contracts, value-free `UNRESOLVED` diagnostics & redacted disclosure `curl`, dual-HAR A/B diffing + `promote-to-live` + `run-live-suite`, dedicated deterministic **BFLA** engine, and first-class **GraphQL** field-level authorization).
+> Status: Phases 0–9 (9.1–9.5) + Local Web UI complete & verified (300 automated tests passing, `ruff` + `mypy --strict` clean; **Phases 6, 7, 8 & Local UI manually verified end-to-end** against VAmPI over Cloudflare Quick Tunnel and OWASP Juice Shop; **Phase 9** adds real-world auth/contracts, value-free `UNRESOLVED` diagnostics & redacted disclosure `curl`, dual-HAR A/B diffing + `promote-to-live` + `run-live-suite`, dedicated deterministic **BFLA** engine, and first-class **GraphQL** field-level authorization).
 
-- **Manual de uso detallado (guías paso a paso con VAmPI, OWASP Juice Shop y Fase 9):** [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
-- **Architecture Decision Records (ADRs):** [docs/adr/](docs/adr/) (ADR-0001 through ADR-0016)
+- **Manual de uso de la Interfaz Web Local (para empezar paso a paso):** [docs/MANUAL_USUARIO_UI.md](docs/MANUAL_USUARIO_UI.md)
+- **Manual técnico CLI (guías paso a paso con VAmPI, OWASP Juice Shop y Fase 9):** [docs/USER_MANUAL.md](docs/USER_MANUAL.md)
+- **Architecture Decision Records (ADRs):** [docs/adr/](docs/adr/) (ADR-0001 through ADR-0017)
 
 ## Safety & Integrity Guarantees
 

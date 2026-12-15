@@ -19,8 +19,14 @@ from cagebounty.config.bfla_schema import (
     render_bfla_body_bytes,
     render_bfla_url,
 )
+from cagebounty.config.graphql import GraphqlFieldAuthContract
 from cagebounty.evidence.hashing import sha256_bytes, verify_evidence_record
 from cagebounty.evidence.models import ControlType, EvidenceRecord
+from cagebounty.verification.graphql import (
+    evaluate_graphql_field_denial,
+    find_fail_closed_graphql_error,
+    is_graphql_envelope,
+)
 from cagebounty.verification.idor import (
     EvidenceItem,
     _decode_utf8_text,
@@ -170,9 +176,16 @@ class BflaVerifier:
                 return _result(VerdictStatus.UNRESOLVED, "BFLA-UNRESOLVED-TRANSPORT", health_err)
 
         privileged, unauth, low_priv = ordered
+        gql_contract: GraphqlFieldAuthContract | None = (
+            test_case.graphql_contract
+            if test_case.graphql_contract is not None
+            else (GraphqlFieldAuthContract() if test_case.graphql_operation is not None else None)
+        )
 
         # 3. Validate privileged baseline (admin/high role MUST succeed with privileged_marker)
-        if not self._matches_privileged_success(privileged, test_case, contract):
+        if not self._matches_privileged_success(
+            privileged, test_case, contract, gql_contract=gql_contract
+        ):
             return _result(
                 VerdictStatus.UNRESOLVED,
                 "BFLA-UNRESOLVED-PRIVILEGED-CONTROL",
@@ -180,10 +193,17 @@ class BflaVerifier:
             )
 
         # 4. Evaluate unauthenticated observation
-        if self._matches_privileged_success(unauth, test_case, contract):
+        if self._matches_privileged_success(
+            unauth, test_case, contract, gql_contract=gql_contract
+        ):
+            rule_id = (
+                "GQL-BFLA-CONFIRMED-UNAUTH-001"
+                if gql_contract is not None
+                else "BFLA-CONFIRMED-UNAUTH-001"
+            )
             return _result(
                 VerdictStatus.CONFIRMED,
-                "BFLA-CONFIRMED-UNAUTH-001",
+                rule_id,
                 "PRIVILEGED_CONTROL_VALID",
                 "UNAUTHENTICATED_PRIVILEGED_ACCESS",
             )
@@ -193,6 +213,7 @@ class BflaVerifier:
             contract,
             expected_statuses=contract.unauthenticated_expected_statuses,
             allow_empty_2xx=False,
+            gql_contract=gql_contract,
         )
         if unauth_leaked:
             return _result(
@@ -208,10 +229,13 @@ class BflaVerifier:
             )
 
         # 5. Evaluate low-privilege cross-role observation
-        if self._matches_privileged_success(low_priv, test_case, contract):
+        if self._matches_privileged_success(
+            low_priv, test_case, contract, gql_contract=gql_contract
+        ):
+            rule_id = "GQL-BFLA-CONFIRMED-001" if gql_contract is not None else "BFLA-CONFIRMED-001"
             return _result(
                 VerdictStatus.CONFIRMED,
-                "BFLA-CONFIRMED-001",
+                rule_id,
                 "PRIVILEGED_CONTROL_VALID",
                 "UNAUTHENTICATED_CONTROL_VALID",
                 "LOW_PRIVILEGE_EXECUTED_PRIVILEGED_OPERATION",
@@ -223,6 +247,7 @@ class BflaVerifier:
             contract,
             expected_statuses=contract.denied_expected_statuses,
             allow_empty_2xx=True,
+            gql_contract=gql_contract,
         )
         if low_leaked:
             return _result(
@@ -231,11 +256,19 @@ class BflaVerifier:
                 "PRIVILEGED_MARKER_OBSERVED_OUTSIDE_CONTRACT_FIELD",
             )
         if denied_ok:
-            is_empty_2xx = (
+            is_2xx = (
                 low_priv.record.response_status is not None
                 and 200 <= low_priv.record.response_status < 300
             )
-            if is_empty_2xx:
+            if is_2xx and gql_contract is not None:
+                return _result(
+                    VerdictStatus.DISPROVEN,
+                    "GQL-BFLA-DISPROVEN-FIELD-001",
+                    "PRIVILEGED_CONTROL_VALID",
+                    "UNAUTHENTICATED_CONTROL_VALID",
+                    "GRAPHQL_FIELD_DENIED_WITHOUT_MARKER",
+                )
+            if is_2xx:
                 return _result(
                     VerdictStatus.DISPROVEN,
                     "BFLA-DISPROVEN-EMPTY-001",
@@ -262,6 +295,8 @@ class BflaVerifier:
         item: EvidenceItem,
         test_case: BflaTestCase,
         contract: BflaContract,
+        *,
+        gql_contract: GraphqlFieldAuthContract | None = None,
     ) -> bool:
         if item.record.response_status != contract.privileged_expected_status:
             return False
@@ -277,6 +312,12 @@ class BflaVerifier:
             parsed, _ = _parse_json_document(item.body_bytes)
         except _JsonContractError:
             return False
+        if gql_contract is not None:
+            if not is_graphql_envelope(parsed):
+                return False
+            assert isinstance(parsed, dict)
+            if find_fail_closed_graphql_error(parsed, gql_contract) is not None:
+                return False
         extracted = _extract_string_at_path(parsed, contract.privileged_marker_json_path)
         return extracted == test_case.privileged_marker
 
@@ -288,10 +329,17 @@ class BflaVerifier:
         *,
         expected_statuses: tuple[int, ...],
         allow_empty_2xx: bool,
+        gql_contract: GraphqlFieldAuthContract | None = None,
     ) -> tuple[bool, bool]:
         """Return (is_valid_denial, marker_leaked_anywhere)."""
         status = item.record.response_status
         is_expected_4xx = status in expected_statuses
+        is_gql_2xx_candidate = (
+            gql_contract is not None
+            and contract.response_mode == "json_path"
+            and status is not None
+            and 200 <= status < 300
+        )
         is_empty_2xx_candidate = (
             allow_empty_2xx
             and contract.response_mode == "json_path"
@@ -336,20 +384,27 @@ class BflaVerifier:
         ):
             return False, True
 
-        if not (is_expected_4xx or is_empty_2xx_candidate):
+        if not (is_expected_4xx or is_empty_2xx_candidate or is_gql_2xx_candidate):
             return False, False
         if not _has_bfla_content_type(item.record, contract, is_error_response=is_expected_4xx):
             return False, False
 
-        if is_empty_2xx_candidate and not is_expected_4xx:
+        if not is_expected_4xx:
             assert parsed is not None
-            if contract.denied_empty_root_array and parsed == []:
-                return True, False
-            if contract.denied_empty_json_path is not None:
-                return (
-                    _has_explicit_empty_value_at_path(parsed, contract.denied_empty_json_path),
-                    False,
+            if is_empty_2xx_candidate:
+                if contract.denied_empty_root_array and parsed == []:
+                    return True, False
+                if contract.denied_empty_json_path is not None and (
+                    _has_explicit_empty_value_at_path(parsed, contract.denied_empty_json_path)
+                ):
+                    return True, False
+            if is_gql_2xx_candidate and gql_contract is not None:
+                denied, _reasons = evaluate_graphql_field_denial(
+                    parsed,
+                    marker_path=contract.privileged_marker_json_path,
+                    contract=gql_contract,
                 )
+                return denied, False
             return False, False
 
         return True, False

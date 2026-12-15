@@ -496,7 +496,29 @@ Esta validación puso a prueba dos comportamientos frecuentes en APIs reales y G
 
 ---
 
-## 8. Solución de problemas frecuentes
+## 8. Flujos avanzados del mundo real (Fase 9: 9.1 – 9.5)
+
+- **9.1 Autenticación y contratos reales (ADR-0012):**
+  - `init` soporta `--extra-header "X-Tenant-ID: acme"`, múltiples cookies con `--extra-cookie-ref "cf_clearance=CAGEBOUNTY_CF_COOKIE"` + `--static-cookie "locale=es"`, tokens CSRF runtime (`--csrf-header X-CSRF-Token --csrf-token-ref CAGEBOUNTY_CSRF_A`), arrays JSON raíz (`--negative-empty-root-array`, `--disproven-empty-root-array`), búsqueda independiente del orden (`--array-lookup-id-field id`) y MIME de error (`--error-content-types application/problem+json,text/plain`).
+- **9.2 Diagnóstico sin valores y `curl` redactado (ADR-0013):**
+  - `draft-from-capture --verbose` desglosa cada entrada descartada con su motivo exacto (`skip_reasons`).
+  - `run` e `inspect` muestran estructura JSON sin valores (`Body Structure`) y causa accionable ante `UNRESOLVED` (nunca imprime datos sensibles).
+  - `export --template disclosure` incluye comandos `curl` redactados listos para triage con variables `${CAGEBOUNTY_TOKEN_A}` / `${CAGEBOUNTY_CSRF_A}` y encabezados auxiliares.
+- **9.3 Flujo A/B, promoción a live y suites live auditadas (ADR-0014):**
+  - `draft-from-capture --file-a user-a.har --file-b user-b.har --output-dir /tmp/drafts`: empareja automáticamente `resource_a_id`/`resource_b_id` e infiere paths candidatos de marcador en memoria sin persistir PII ni secretos.
+  - `promote-to-live --draft ... --target-origin https://... --program-policy policy.json --output live.json --acknowledge-markers-reviewed` (o `--draft-dir` / `--output-dir`): valida y promueve borradores revisados a `schema_version: 3` sin enviar tráfico.
+  - `run-live-suite --suite live/suite.json --program-policy policy.json`: dry-run por defecto con un único `Suite Plan Digest` SHA-256, presupuesto global compartido (`max_requests_per_suite`) y auditoría `audit.jsonl`.
+- **9.4 Motor determinista dedicado BFLA (ADR-0015):**
+  - Separado de `IdorVerifier`: `bfla-init`, `bfla-run` y `bfla-run-live` ejecutan los 3 controles verticales (`PRIVILEGED_POSITIVE`, `UNAUTHENTICATED`, `LOW_PRIVILEGE_CROSS_ROLE`).
+  - Métodos mutantes (`PUT`/`PATCH`/`DELETE`) requieren doble opt-in (`--allow-state-changing` + `--canary-attestation`).
+- **9.5 Soporte GraphQL y autorización por campo (ADR-0016):**
+  - `init` y `bfla-init` aceptan `--graphql-operation-name`, `--graphql-query`, `--graphql-variables` y doble opt-in `--graphql-mutation --canary-attestation`.
+  - Evalúa sobres `data` + `errors`: confirma `CONFIRMED` (`GQL-IDOR-CONFIRMED-001` / `GQL-BFLA-CONFIRMED-001`) aunque haya errores parciales en campos hermanos, valida `DISPROVEN` por campo (`GQL-*-DISPROVEN-FIELD-001` cuando el campo es `null` + `extensions.code` denegado sin fugas), y falla cerrado (`UNRESOLVED`) ante `BAD_USER_INPUT` / `GRAPHQL_VALIDATION_FAILED`.
+  - `draft-from-capture` deduplica operaciones distintas sobre `/graphql` por `operationName` y salta mutaciones de forma fail-closed (`graphql_mutation_requires_opt_in`).
+
+---
+
+## 9. Solución de problemas frecuentes
 
 - **`POSITIVE_CONTROL_INVALID` (`status=401`):** En VAmPI los JWT expiran en 60 segundos por defecto. Levanta el contenedor con `-e tokentimetolive=600` y vuelve a hacer login antes de ejecutar `cagebounty run`.
 - **`Error: explicit local target authorization is required` (exit `2`):** `cagebounty run` falla cerrado si no indicas `--authorized-port <PORT>` (coincidiendo exactamente con `target_origin`) o `--mock-mode {secure,vulnerable}`.

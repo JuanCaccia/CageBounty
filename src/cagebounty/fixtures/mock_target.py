@@ -572,18 +572,184 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _handle_graphql(self, config: MockTargetConfig, payload: dict[str, Any]) -> None:
+        query = payload.get("query")
+        op_name = str(payload.get("operationName") or "")
+        raw_vars = payload.get("variables")
+        variables: dict[str, Any] = raw_vars if isinstance(raw_vars, dict) else {}
+        if not isinstance(query, str) or "{" not in query:
+            self._send_json(
+                200,
+                {
+                    "data": None,
+                    "errors": [
+                        {
+                            "message": "Invalid GraphQL query",
+                            "extensions": {"code": "GRAPHQL_PARSE_FAILED"},
+                        }
+                    ],
+                },
+            )
+            return
+
+        if "INVALID_FIELD" in query:
+            self._send_json(
+                200,
+                {
+                    "data": None,
+                    "errors": [
+                        {
+                            "message": "Unknown field INVALID_FIELD",
+                            "extensions": {"code": "BAD_USER_INPUT"},
+                        }
+                    ],
+                },
+            )
+            return
+
+        identity = self._authenticate(config)
+
+        # BFLA GraphQL admin query or opt-in mutation
+        if op_name in ("AdminAuditSummary", "AdminResetCanary") or "adminAudit" in query:
+            field_name = "adminResetCanary" if "adminResetCanary" in query else "adminAudit"
+            if identity is None:
+                self._send_json(
+                    200,
+                    {
+                        "data": {field_name: None},
+                        "errors": [
+                            {
+                                "message": "Authentication required",
+                                "path": [field_name],
+                                "extensions": {"code": "UNAUTHENTICATED"},
+                            }
+                        ],
+                    },
+                )
+                return
+            if identity == "identity_b" and config.mode is MockMode.SECURE:
+                self._send_json(
+                    200,
+                    {
+                        "data": {field_name: None},
+                        "errors": [
+                            {
+                                "message": "Admin role required",
+                                "path": [field_name],
+                                "extensions": {"code": "FORBIDDEN"},
+                            }
+                        ],
+                    },
+                )
+                return
+            self._send_json(
+                200,
+                {"data": {field_name: {"marker": config.marker_a}}},
+            )
+            return
+
+        # BOLA GraphQL query with field-level authorization
+        if identity is None:
+            self._send_json(
+                200,
+                {
+                    "data": {"order": None},
+                    "errors": [
+                        {
+                            "message": "Authentication required",
+                            "path": ["order"],
+                            "extensions": {"code": "UNAUTHENTICATED"},
+                        }
+                    ],
+                },
+            )
+            return
+
+        resource_id = variables.get("id")
+        if not isinstance(resource_id, str) or not _RESOURCE_ID_RE.fullmatch(resource_id):
+            self._send_json(
+                200,
+                {
+                    "data": {"order": None},
+                    "errors": [
+                        {
+                            "message": "Invalid order id",
+                            "extensions": {"code": "BAD_USER_INPUT"},
+                        }
+                    ],
+                },
+            )
+            return
+
+        resources: dict[str, tuple[str, str]] = {
+            config.resource_a_id: ("identity_a", config.marker_a),
+            config.resource_b_id: ("identity_b", config.marker_b),
+        }
+        entry = resources.get(resource_id)
+        if entry is None:
+            self._send_json(
+                200,
+                {
+                    "data": {"order": None},
+                    "errors": [
+                        {
+                            "message": "Order not found",
+                            "path": ["order"],
+                            "extensions": {"code": "NOT_FOUND"},
+                        }
+                    ],
+                },
+            )
+            return
+
+        owner, marker = entry
+        is_cross = owner != identity
+        if is_cross and config.mode is MockMode.SECURE:
+            # Field-level authorization: order.id visible, order.secret nulled + FORBIDDEN error
+            self._send_json(
+                200,
+                {
+                    "data": {"order": {"id": resource_id, "secret": None}},
+                    "errors": [
+                        {
+                            "message": "Forbidden field access",
+                            "path": ["order", "secret"],
+                            "extensions": {"code": "FORBIDDEN"},
+                        }
+                    ],
+                },
+            )
+            return
+
+        if is_cross:
+            # Vulnerable mode with a sibling partial warning error to verify partial-data CONFIRMED
+            self._send_json(
+                200,
+                {
+                    "data": {"order": {"id": resource_id, "secret": marker}},
+                    "errors": [
+                        {
+                            "message": "Non-fatal sibling field warning",
+                            "path": ["order", "auditNote"],
+                            "extensions": {"code": "PARTIAL_WARNING"},
+                        }
+                    ],
+                },
+            )
+            return
+
+        self._send_json(
+            200,
+            {"data": {"order": {"id": resource_id, "secret": marker}}},
+        )
+
     def do_POST(self) -> None:
         config = self.server.mock_config
         self._record_request_metrics()
 
         parsed = urlsplit(self.path)
-        if parsed.path != "/api/v1/resources/lookup" or parsed.query:
+        if parsed.path not in ("/api/v1/resources/lookup", "/graphql") or parsed.query:
             self._send_json(404, {"error": "not_found"})
-            return
-
-        identity = self._authenticate(config)
-        if identity is None:
-            self._send_json(401, {"error": "unauthorized"})
             return
 
         raw_len = self.headers.get("Content-Length", "0")
@@ -604,6 +770,15 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
             return
         if not isinstance(payload, dict):
             self._send_json(400, {"error": "json_root_not_object"})
+            return
+
+        if parsed.path == "/graphql":
+            self._handle_graphql(config, payload)
+            return
+
+        identity = self._authenticate(config)
+        if identity is None:
+            self._send_json(401, {"error": "unauthorized"})
             return
 
         resource_id: Any = payload.get("resource_id")

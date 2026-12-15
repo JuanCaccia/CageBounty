@@ -12,6 +12,12 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cagebounty.config.graphql import (
+    GraphqlFieldAuthContract,
+    GraphqlOperation,
+    render_graphql_body,
+)
+
 _ORIGIN_RE = re.compile(r"^http://127\.0\.0\.1:([1-9][0-9]{0,4})$")
 _ENV_REF_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -141,7 +147,19 @@ def validate_query_template(query_template: Mapping[str, str]) -> dict[str, str]
     return dict(sorted(cleaned.items()))
 
 
-def _validate_body_node(node: Any, *, depth: int, counter: list[int]) -> bool:
+_MULTILINE_SAFE_UNSAFE_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u0085\u061c\u200e\u200f"
+    r"\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+
+
+def _validate_body_node(
+    node: Any,
+    *,
+    depth: int,
+    counter: list[int],
+    allow_graphql_query: bool = False,
+) -> bool:
     """Validate a JSON template node recursively; return True if '{resource_id}' appears."""
     if depth > _MAX_BODY_DEPTH:
         raise ValueError(f"request_body_template exceeds maximum nesting depth ({_MAX_BODY_DEPTH})")
@@ -156,7 +174,8 @@ def _validate_body_node(node: Any, *, depth: int, counter: list[int]) -> bool:
             raise ValueError("request_body_template must not contain NaN or Infinity")
         return False
     if isinstance(node, str):
-        if _MARKER_UNSAFE_RE.search(node) is not None:
+        unsafe_re = _MULTILINE_SAFE_UNSAFE_RE if allow_graphql_query else _MARKER_UNSAFE_RE
+        if unsafe_re.search(node) is not None:
             raise ValueError("request_body_template strings must not contain control/BiDi chars")
         if _MARKER_AUTH_PREFIX_RE.match(node.strip()) is not None:
             raise ValueError("request_body_template must not embed authorization credentials")
@@ -176,7 +195,10 @@ def _validate_body_node(node: Any, *, depth: int, counter: list[int]) -> bool:
                 raise ValueError("request_body_template keys must not contain control/BiDi chars")
             if "{resource_id}" in key:
                 raise ValueError("request_body_template keys must not contain '{resource_id}'")
-            if _validate_body_node(value, depth=depth + 1, counter=counter):
+            allow_ml = allow_graphql_query and depth == 0 and key == "query"
+            if _validate_body_node(
+                value, depth=depth + 1, counter=counter, allow_graphql_query=allow_ml
+            ):
                 has_placeholder = True
         return has_placeholder
     raise ValueError(f"Unsupported value type in request_body_template: {type(node).__name__}")
@@ -604,6 +626,8 @@ class TestCase(BaseModel):
     query_template: dict[str, str] | None = None
     allow_request_body: bool = False
     request_body_template: dict[str, Any] | None = None
+    graphql_operation: GraphqlOperation | None = None
+    graphql_contract: GraphqlFieldAuthContract | None = None
     fixture_contract: FixtureContract = Field(default_factory=FixtureContract)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
@@ -674,7 +698,7 @@ class TestCase(BaseModel):
             return None
         if not isinstance(value, dict) or not value:
             raise ValueError("request_body_template must be a non-empty JSON object")
-        _validate_body_node(value, depth=0, counter=[0])
+        _validate_body_node(value, depth=0, counter=[0], allow_graphql_query=("query" in value))
         serialized = json.dumps(
             value,
             sort_keys=True,
@@ -713,6 +737,23 @@ class TestCase(BaseModel):
         if _MARKER_AUTH_PREFIX_RE.match(value.strip()) is not None:
             raise ValueError("Marker must be a synthetic value, never an authorization credential")
         return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _populate_graphql_body(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("graphql_operation") is not None:
+            copied = dict(data)
+            op_raw = copied["graphql_operation"]
+            op = (
+                op_raw
+                if isinstance(op_raw, GraphqlOperation)
+                else GraphqlOperation.model_validate(op_raw)
+            )
+            if copied.get("request_body_template") is None:
+                copied["request_body_template"] = render_graphql_body(op)
+                copied["allow_request_body"] = True
+            return copied
+        return data
 
     @model_validator(mode="after")
     def _check_cross_field_invariants(self) -> TestCase:
@@ -789,6 +830,8 @@ class TestCase(BaseModel):
                 raise ValueError("query_template requires schema_version=2")
             if self.allow_request_body or self.request_body_template is not None:
                 raise ValueError("request_body_template requires schema_version=2")
+            if self.graphql_operation is not None or self.graphql_contract is not None:
+                raise ValueError("GraphQL options require schema_version=2 or 3")
             if self.fixture_contract.response_mode != "json_path":
                 raise ValueError("response_mode='text_exact' requires schema_version=2")
             if (
@@ -814,6 +857,15 @@ class TestCase(BaseModel):
             return self
 
         # schema_version in (2, 3) invariants
+        if self.graphql_operation is not None:
+            if method != "POST":
+                raise ValueError("GraphQL TestCases require HTTP POST")
+            expected_gql_body = render_graphql_body(self.graphql_operation)
+            if self.request_body_template != expected_gql_body:
+                raise ValueError(
+                    "request_body_template must match rendered graphql_operation payload"
+                )
+
         if method == "POST":
             if not self.allow_request_body or self.request_body_template is None:
                 raise ValueError(
@@ -828,9 +880,11 @@ class TestCase(BaseModel):
         has_in_query = self.query_template is not None and any(
             val == "{resource_id}" for val in self.query_template.values()
         )
-        has_in_body = (
-            self.request_body_template is not None
-            and _validate_body_node(self.request_body_template, depth=0, counter=[0])
+        has_in_body = self.request_body_template is not None and _validate_body_node(
+            self.request_body_template,
+            depth=0,
+            counter=[0],
+            allow_graphql_query=(self.graphql_operation is not None),
         )
         if not (has_in_path or has_in_query or has_in_body):
             raise ValueError(

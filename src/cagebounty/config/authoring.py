@@ -8,6 +8,11 @@ import secrets
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from cagebounty.config.graphql import (
+    GraphqlFieldAuthContract,
+    GraphqlOperation,
+    render_graphql_body,
+)
 from cagebounty.config.schema import (
     AuthProfile,
     AuthScheme,
@@ -204,6 +209,8 @@ def build_test_case_template(
     response_mode: ResponseMode = "json_path",
     expected_content_type_prefix: str = "application/json",
     error_content_type_prefixes: tuple[str, ...] | None = None,
+    graphql_operation: GraphqlOperation | None = None,
+    graphql_contract: GraphqlFieldAuthContract | None = None,
     target_mode: Literal["local", "live"] = "local",
     target_origin: str | None = None,
     schema_version: int | None = None,
@@ -217,6 +224,12 @@ def build_test_case_template(
         if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
             raise ValueError("port must be an integer between 1 and 65535")
         resolved_origin = target_origin or f"http://127.0.0.1:{port}"
+
+    effective_body = (
+        render_graphql_body(graphql_operation)
+        if (graphql_operation is not None and request_body_template is None)
+        else request_body_template
+    )
 
     parsed_marker_path = parse_json_field_path(marker_json_path)
     parsed_id_path = (
@@ -265,7 +278,9 @@ def build_test_case_template(
         or auth_profile != AuthProfile()
         or bool(extra_headers)
         or query_template is not None
-        or request_body_template is not None
+        or effective_body is not None
+        or graphql_operation is not None
+        or graphql_contract is not None
         or response_mode != "json_path"
         or parsed_neg_empty_path is not None
         or parsed_disp_empty_path is not None
@@ -321,9 +336,13 @@ def build_test_case_template(
             payload["extra_headers"] = dict(extra_headers)
         if query_template is not None:
             payload["query_template"] = dict(query_template)
-        if request_body_template is not None:
+        if effective_body is not None:
             payload["allow_request_body"] = True
-            payload["request_body_template"] = dict(request_body_template)
+            payload["request_body_template"] = dict(effective_body)
+        if graphql_operation is not None:
+            payload["graphql_operation"] = graphql_operation.model_dump()
+        if graphql_contract is not None:
+            payload["graphql_contract"] = graphql_contract.model_dump()
 
     return TestCase.model_validate(payload)
 

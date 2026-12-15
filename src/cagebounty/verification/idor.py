@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+from cagebounty.config.graphql import GraphqlFieldAuthContract
 from cagebounty.config.schema import (
     FixtureContract,
     JsonPathSegment,
@@ -18,6 +19,12 @@ from cagebounty.config.schema import (
 )
 from cagebounty.evidence.hashing import sha256_bytes, verify_evidence_record
 from cagebounty.evidence.models import ControlType, EvidenceRecord
+from cagebounty.verification.graphql import (
+    evaluate_graphql_field_denial,
+    find_fail_closed_graphql_error,
+    is_graphql_envelope,
+    is_graphql_negative_control_valid,
+)
 from cagebounty.verification.verdicts import VerdictResult, VerdictStatus
 
 VERIFIER_VERSION = "0.2.0"
@@ -441,6 +448,12 @@ class IdorVerifier:
                 "CROSS_IDENTITY_MALFORMED_JSON",
             )
 
+        gql_contract: GraphqlFieldAuthContract | None = (
+            test_case.graphql_contract
+            if test_case.graphql_contract is not None
+            else (GraphqlFieldAuthContract() if test_case.graphql_operation is not None else None)
+        )
+
         target_node = _resolve_target_node(cross_json, contract, test_case.resource_b_id)
         extracted_marker = (
             None
@@ -466,9 +479,12 @@ class IdorVerifier:
             and extracted_marker == test_case.marker_b
         ):
             if extracted_id == test_case.resource_b_id:
+                rule_id = (
+                    "GQL-IDOR-CONFIRMED-001" if gql_contract is not None else "IDOR-CONFIRMED-001"
+                )
                 return _result(
                     VerdictStatus.CONFIRMED,
-                    "IDOR-CONFIRMED-001",
+                    rule_id,
                     "POSITIVE_CONTROL_VALID",
                     "NEGATIVE_CONTROL_VALID",
                     "EXACT_MARKER_B_AT_CONTRACT_PATH",
@@ -491,6 +507,15 @@ class IdorVerifier:
                 "IDOR-UNRESOLVED-OFF-CONTRACT-MARKER",
                 "MARKER_B_OBSERVED_OUTSIDE_CONTRACT_FIELD",
             )
+
+        if gql_contract is not None and isinstance(cross_json, dict):
+            fail_err = find_fail_closed_graphql_error(cross_json, gql_contract)
+            if fail_err is not None:
+                return _result(
+                    VerdictStatus.UNRESOLVED,
+                    "GQL-IDOR-UNRESOLVED-QUERY-ERROR",
+                    f"GRAPHQL_FAIL_CLOSED_ERROR_{fail_err}",
+                )
 
         if (
             is_cross_error_status
@@ -524,6 +549,25 @@ class IdorVerifier:
                 "NEGATIVE_CONTROL_VALID",
                 "CROSS_IDENTITY_EMPTY_AT_CONTRACT_PATH",
             )
+
+        if (
+            gql_contract is not None
+            and cross.record.response_status is not None
+            and 200 <= cross.record.response_status < 300
+        ):
+            gql_denied, gql_reasons = evaluate_graphql_field_denial(
+                cross_json,
+                marker_path=contract.marker_json_path,
+                contract=gql_contract,
+            )
+            if gql_denied:
+                return _result(
+                    VerdictStatus.DISPROVEN,
+                    "GQL-IDOR-DISPROVEN-FIELD-001",
+                    "POSITIVE_CONTROL_VALID",
+                    "NEGATIVE_CONTROL_VALID",
+                    *gql_reasons,
+                )
 
         return _result(
             VerdictStatus.UNRESOLVED,
@@ -624,6 +668,17 @@ class IdorVerifier:
             parsed, _ = _parse_json_document(item.body_bytes)
         except _JsonContractError:
             return False
+        gql_contract = (
+            test_case.graphql_contract
+            if test_case.graphql_contract is not None
+            else (GraphqlFieldAuthContract() if test_case.graphql_operation is not None else None)
+        )
+        if gql_contract is not None:
+            if not is_graphql_envelope(parsed):
+                return False
+            assert isinstance(parsed, dict)
+            if find_fail_closed_graphql_error(parsed, gql_contract) is not None:
+                return False
         target_node = _resolve_target_node(parsed, contract, test_case.resource_a_id)
         if target_node is _MISSING:
             return False
@@ -645,12 +700,18 @@ class IdorVerifier:
         item: EvidenceItem, test_case: TestCase, contract: FixtureContract
     ) -> bool:
         status = item.record.response_status
+        gql_contract = (
+            test_case.graphql_contract
+            if test_case.graphql_contract is not None
+            else (GraphqlFieldAuthContract() if test_case.graphql_operation is not None else None)
+        )
         is_expected_4xx = status in contract.negative_expected_statuses
         is_soft_2xx_candidate = (
             contract.response_mode == "json_path"
             and (
                 contract.negative_empty_json_path is not None
                 or contract.negative_empty_root_array
+                or gql_contract is not None
             )
             and status is not None
             and 200 <= status < 300
@@ -705,8 +766,16 @@ class IdorVerifier:
         if is_soft_2xx_candidate and not is_expected_4xx:
             if contract.negative_empty_root_array and parsed == []:
                 return True
-            if contract.negative_empty_json_path is not None:
-                return _has_explicit_empty_value_at_path(parsed, contract.negative_empty_json_path)
+            if contract.negative_empty_json_path is not None and _has_explicit_empty_value_at_path(
+                parsed, contract.negative_empty_json_path
+            ):
+                return True
+            if gql_contract is not None:
+                return is_graphql_negative_control_valid(
+                    parsed,
+                    marker_path=contract.marker_json_path,
+                    contract=gql_contract,
+                )
             return False
         return True
 

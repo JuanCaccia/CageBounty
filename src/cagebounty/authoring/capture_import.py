@@ -25,6 +25,12 @@ from urllib.parse import parse_qsl, urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 
 from cagebounty.config.authoring import build_test_case_template
+from cagebounty.config.graphql import (
+    GraphqlFieldAuthContract,
+    GraphqlOperation,
+    extract_graphql_operation_info,
+    render_graphql_body,
+)
 from cagebounty.config.schema import (
     AuthScheme,
     HttpMethod,
@@ -651,9 +657,44 @@ def _derive_distinct_resource_ids(observed_id: str) -> tuple[str, str, str]:
     return res_a, res_b, res_neg
 
 
-def _slugify_name(method: str, path_template: str, index: int) -> str:
+def _parameterize_graphql_request(
+    raw_body: str | None,
+) -> tuple[str | None, GraphqlOperation | None, dict[str, Any] | None, str | None]:
+    """Detect GraphQL JSON POST body and parameterize resource ID inside variables.
+
+    Returns (skip_reason, graphql_op, rendered_body, observed_id).
+    Mutations are skipped fail-closed with 'graphql_mutation_requires_opt_in'.
+    """
+    info = extract_graphql_operation_info(raw_body)
+    if info is None:
+        return None, None, None, None
+    op_type, op_name, query_text, variables = info
+    if op_type == "mutation":
+        return "graphql_mutation_requires_opt_in", None, None, None
+    if not variables:
+        return "no_resource_id_parameter", None, None, None
+    var_tpl, observed_id = _parameterize_json_body(json.dumps(variables))
+    if var_tpl is None or observed_id is None:
+        return "no_resource_id_parameter", None, None, None
+    try:
+        gql_op = GraphqlOperation(
+            operation_type="query",
+            operation_name=op_name,
+            query=query_text,
+            variables_template=var_tpl,
+        )
+    except ValueError:
+        return "contract_validation_error", None, None, None
+    return None, gql_op, render_graphql_body(gql_op), observed_id
+
+
+def _slugify_name(method: str, path_template: str, index: int, suffix: str | None = None) -> str:
     cleaned = re.sub(r"[^a-z0-9]+", "-", path_template.lower()).strip("-")
-    cleaned = cleaned[:36] or "endpoint"
+    cleaned = cleaned[:30] or "endpoint"
+    if suffix:
+        clean_sfx = re.sub(r"[^a-z0-9]+", "-", suffix.lower()).strip("-")[:20]
+        if clean_sfx:
+            return f"{index:02d}-{method.lower()}-{cleaned}-{clean_sfx}"
     return f"{index:02d}-{method.lower()}-{cleaned}"
 
 
@@ -747,13 +788,23 @@ def import_capture_drafts(
         path_template = parsed_url.path
         query_template: dict[str, str] | None = None
         body_template: dict[str, Any] | None = None
+        gql_op: GraphqlOperation | None = None
         param_location: Literal["path", "query", "body"] | None = None
         observed_id: str | None = None
 
         if ex.method == "POST":
-            body_template, observed_id = _parameterize_json_body(ex.request_body)
-            if body_template is not None and observed_id is not None:
+            gql_skip, gql_op, gql_body, gql_id = _parameterize_graphql_request(ex.request_body)
+            if gql_skip is not None:
+                _record_skip(entry_idx, ex.method, raw_path_only, gql_skip, redactor)
+                continue
+            if gql_op is not None and gql_body is not None and gql_id is not None:
+                body_template = gql_body
+                observed_id = gql_id
                 param_location = "body"
+            else:
+                body_template, observed_id = _parameterize_json_body(ex.request_body)
+                if body_template is not None and observed_id is not None:
+                    param_location = "body"
         else:
             q_tpl, q_id = _parameterize_query(parsed_url.query)
             if q_tpl is not None and q_id is not None:
@@ -777,10 +828,15 @@ def import_capture_drafts(
             _record_skip(entry_idx, ex.method, raw_path_only, "invalid_path_template", redactor)
             continue
 
+        sig_keys: tuple[str, ...] = (
+            (f"gql:{gql_op.operation_name}",)
+            if gql_op is not None
+            else (tuple(sorted(query_template.keys())) if query_template else ())
+        )
         sig = (
             ex.method,
             path_template,
-            tuple(sorted(query_template.keys())) if query_template else (),
+            sig_keys,
             param_location,
         )
         if sig in seen_signatures:
@@ -797,13 +853,27 @@ def import_capture_drafts(
         )
         res_a, res_b, res_neg = _derive_distinct_resource_ids(observed_id)
         draft_idx = len(drafts) + 1
-        draft_id = _slugify_name(ex.method, path_template, draft_idx)
+        draft_id = _slugify_name(
+            ex.method,
+            path_template,
+            draft_idx,
+            suffix=(gql_op.operation_name if gql_op is not None else None),
+        )
         method_typed: HttpMethod = "POST" if ex.method == "POST" else "GET"
 
+        op_label = (
+            f"{ex.method} {path_template} ({gql_op.operation_name})"
+            if gql_op is not None
+            else f"{ex.method} {path_template}"
+        )
         notes: list[str] = [
             f"Inferred from {source_format} capture ({param_location} parameter).",
             "Review resource_b_id, synthetic markers, and marker_json_path before running.",
         ]
+        if gql_op is not None:
+            notes.append(
+                f"GraphQL operation '{gql_op.operation_name}' detected and deduplicated by name."
+            )
         if observed_origin != f"http://127.0.0.1:{effective_port}":
             clean_origin = sanitize_untrusted_text(redactor.redact_text(observed_origin))
             notes.append(
@@ -813,7 +883,7 @@ def import_capture_drafts(
 
         try:
             tc = build_test_case_template(
-                name=f"Draft {draft_idx}: {ex.method} {path_template}"[:120],
+                name=f"Draft {draft_idx}: {op_label}"[:120],
                 port=effective_port,
                 path_template=path_template,
                 resource_a_id=res_a,
@@ -828,6 +898,8 @@ def import_capture_drafts(
                 auth_cookie_name=auth_cookie,
                 query_template=query_template,
                 request_body_template=body_template,
+                graphql_operation=gql_op,
+                graphql_contract=(GraphqlFieldAuthContract() if gql_op is not None else None),
                 response_mode=response_mode,
                 expected_content_type_prefix=content_type,
                 schema_version=2,
@@ -1016,25 +1088,35 @@ def _extract_exchange_signature(
     dict[str, Any] | None,
     Literal["path", "query", "body"] | None,
     str | None,
+    GraphqlOperation | None,
 ]:
     parsed_url = urlsplit(ex.url)
     if ex.method not in ("GET", "POST"):
-        return "unsupported_method", None, parsed_url.path or "/", None, None, None, None
+        return "unsupported_method", None, parsed_url.path or "/", None, None, None, None, None
     if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
-        return "invalid_url", None, parsed_url.path or "/", None, None, None, None
+        return "invalid_url", None, parsed_url.path or "/", None, None, None, None, None
     if any(parsed_url.path.lower().endswith(ext) for ext in _STATIC_EXTENSIONS):
-        return "static_asset", None, parsed_url.path or "/", None, None, None, None
+        return "static_asset", None, parsed_url.path or "/", None, None, None, None, None
 
     path_template = parsed_url.path
     query_template: dict[str, str] | None = None
     body_template: dict[str, Any] | None = None
+    gql_op: GraphqlOperation | None = None
     param_location: Literal["path", "query", "body"] | None = None
     observed_id: str | None = None
 
     if ex.method == "POST":
-        body_template, observed_id = _parameterize_json_body(ex.request_body)
-        if body_template is not None and observed_id is not None:
+        gql_skip, gql_op, gql_body, gql_id = _parameterize_graphql_request(ex.request_body)
+        if gql_skip is not None:
+            return gql_skip, None, parsed_url.path or "/", None, None, None, None, None
+        if gql_op is not None and gql_body is not None and gql_id is not None:
+            body_template = gql_body
+            observed_id = gql_id
             param_location = "body"
+        else:
+            body_template, observed_id = _parameterize_json_body(ex.request_body)
+            if body_template is not None and observed_id is not None:
+                param_location = "body"
     else:
         q_tpl, q_id = _parameterize_query(parsed_url.query)
         if q_tpl is not None and q_id is not None:
@@ -1049,19 +1131,42 @@ def _extract_exchange_signature(
                 param_location = "path"
 
     if param_location is None or observed_id is None:
-        return "no_resource_id_parameter", None, parsed_url.path or "/", None, None, None, None
+        return (
+            "no_resource_id_parameter",
+            None,
+            parsed_url.path or "/",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     try:
         validate_path_template(path_template)
     except ValueError:
-        return "invalid_path_template", None, parsed_url.path or "/", None, None, None, None
+        return "invalid_path_template", None, parsed_url.path or "/", None, None, None, None, None
 
+    sig_keys: tuple[str, ...] = (
+        (f"gql:{gql_op.operation_name}",)
+        if gql_op is not None
+        else (tuple(sorted(query_template.keys())) if query_template else ())
+    )
     sig = (
         ex.method,
         path_template,
-        tuple(sorted(query_template.keys())) if query_template else (),
+        sig_keys,
         param_location,
     )
-    return None, sig, path_template, query_template, body_template, param_location, observed_id
+    return (
+        None,
+        sig,
+        path_template,
+        query_template,
+        body_template,
+        param_location,
+        observed_id,
+        gql_op,
+    )
 
 
 def import_dual_capture_drafts(
@@ -1081,7 +1186,7 @@ def import_dual_capture_drafts(
     # Index valid parameterized exchanges from capture B by structural signature.
     b_by_sig: dict[tuple[str, str, tuple[str, ...], str], tuple[_ParsedExchange, str]] = {}
     for ex_b in exchanges_b:
-        err_b, sig_b, _, _, _, _, obs_id_b = _extract_exchange_signature(ex_b)
+        err_b, sig_b, _, _, _, _, obs_id_b, _ = _extract_exchange_signature(ex_b)
         if err_b is None and sig_b is not None and obs_id_b is not None and sig_b not in b_by_sig:
             b_by_sig[sig_b] = (ex_b, obs_id_b)
 
@@ -1114,6 +1219,7 @@ def import_dual_capture_drafts(
             body_template,
             param_location,
             observed_id_a,
+            gql_op,
         ) = _extract_exchange_signature(ex_a)
         if skip_err is not None or sig is None or param_location is None or observed_id_a is None:
             _record_skip(entry_idx, ex_a.method, path_template, skip_err or "invalid_entry")
@@ -1205,12 +1311,22 @@ def import_dual_capture_drafts(
             )
 
         draft_idx = len(drafts) + 1
-        draft_id = _slugify_name(ex_a.method, path_template, draft_idx)
+        draft_id = _slugify_name(
+            ex_a.method,
+            path_template,
+            draft_idx,
+            suffix=(gql_op.operation_name if gql_op is not None else None),
+        )
         method_typed: HttpMethod = "POST" if ex_a.method == "POST" else "GET"
+        op_label = (
+            f"{ex_a.method} {path_template} ({gql_op.operation_name})"
+            if gql_op is not None
+            else f"{ex_a.method} {path_template}"
+        )
 
         try:
             tc = build_test_case_template(
-                name=f"Draft {draft_idx}: {ex_a.method} {path_template}"[:120],
+                name=f"Draft {draft_idx}: {op_label}"[:120],
                 port=effective_port,
                 path_template=path_template,
                 resource_a_id=res_a,
@@ -1228,6 +1344,8 @@ def import_dual_capture_drafts(
                 extra_headers=aux_headers or None,
                 query_template=query_template,
                 request_body_template=body_template,
+                graphql_operation=gql_op,
+                graphql_contract=(GraphqlFieldAuthContract() if gql_op is not None else None),
                 response_mode=response_mode,
                 expected_content_type_prefix=content_type,
                 schema_version=2,

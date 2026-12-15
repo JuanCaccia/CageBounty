@@ -22,6 +22,11 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from cagebounty.config.graphql import (
+    GraphqlFieldAuthContract,
+    GraphqlOperation,
+    render_graphql_body,
+)
 from cagebounty.config.schema import (
     MAX_REQUEST_BODY_BYTES,
     AuthProfile,
@@ -164,6 +169,8 @@ class BflaTestCase(BaseModel):
     method: BflaHttpMethod = "GET"
     allow_request_body: bool = False
     request_body: dict[str, Any] | None = None
+    graphql_operation: GraphqlOperation | None = None
+    graphql_contract: GraphqlFieldAuthContract | None = None
     allow_state_changing_operation: bool = False
     canary_resource_attestation: str | None = Field(default=None, min_length=12, max_length=256)
     privileged_role: RoleSpec
@@ -220,7 +227,7 @@ class BflaTestCase(BaseModel):
             return None
         if not isinstance(value, dict) or not value:
             raise ValueError("request_body must be a non-empty JSON object")
-        _validate_body_node(value, depth=0, counter=[0])
+        _validate_body_node(value, depth=0, counter=[0], allow_graphql_query=("query" in value))
         raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
             "utf-8"
         )
@@ -246,6 +253,23 @@ class BflaTestCase(BaseModel):
             raise ValueError("canary_resource_attestation must be printable text")
         return value.strip()
 
+    @model_validator(mode="before")
+    @classmethod
+    def _populate_graphql_body(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("graphql_operation") is not None:
+            copied = dict(data)
+            op_raw = copied["graphql_operation"]
+            op = (
+                op_raw
+                if isinstance(op_raw, GraphqlOperation)
+                else GraphqlOperation.model_validate(op_raw)
+            )
+            if copied.get("request_body") is None:
+                copied["request_body"] = render_graphql_body(op)
+                copied["allow_request_body"] = True
+            return copied
+        return data
+
     @model_validator(mode="after")
     def _check_bfla_invariants(self) -> BflaTestCase:
         if self.target_mode == "live":
@@ -270,6 +294,15 @@ class BflaTestCase(BaseModel):
             raise ValueError(
                 "allow_state_changing_operation=True requires canary_resource_attestation"
             )
+
+        if self.graphql_operation is not None:
+            if self.method != "POST":
+                raise ValueError("GraphQL BFLA operations require HTTP POST")
+            expected_body = render_graphql_body(self.graphql_operation)
+            if self.request_body != expected_body:
+                raise ValueError(
+                    "BFLA request_body must match rendered graphql_operation payload"
+                )
 
         if self.method in ("GET", "DELETE"):
             if self.allow_request_body or self.request_body is not None:
@@ -401,6 +434,8 @@ def build_bfla_test_case_template(
     unauthenticated_expected_statuses: tuple[int, ...] = (401, 403),
     denied_empty_json_path: tuple[JsonPathSegment, ...] | None = None,
     error_content_type_prefixes: tuple[str, ...] | None = None,
+    graphql_operation: GraphqlOperation | None = None,
+    graphql_contract: GraphqlFieldAuthContract | None = None,
 ) -> BflaTestCase:
     """Build a strictly validated local or live BflaTestCase template."""
     resolved_origin = (
@@ -410,6 +445,11 @@ def build_bfla_test_case_template(
     )
     if not resolved_origin:
         raise ValueError("target_origin is required for live BFLA test cases")
+    effective_body = (
+        render_graphql_body(graphql_operation)
+        if (graphql_operation is not None and request_body is None)
+        else (dict(request_body) if request_body is not None else None)
+    )
     profile = AuthProfile(
         scheme=auth_scheme,
         header_name=auth_header_name,
@@ -422,8 +462,10 @@ def build_bfla_test_case_template(
         operation_path=operation_path,
         query_params=dict(query_params) if query_params else None,
         method=method,
-        allow_request_body=request_body is not None,
-        request_body=dict(request_body) if request_body is not None else None,
+        allow_request_body=effective_body is not None,
+        request_body=effective_body,
+        graphql_operation=graphql_operation,
+        graphql_contract=graphql_contract,
         allow_state_changing_operation=allow_state_changing_operation,
         canary_resource_attestation=canary_resource_attestation,
         privileged_role=RoleSpec(

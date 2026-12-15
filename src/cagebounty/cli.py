@@ -41,6 +41,7 @@ from cagebounty.config.bfla_schema import (
     build_bfla_test_case_template,
     load_bfla_test_case,
 )
+from cagebounty.config.graphql import GraphqlFieldAuthContract, GraphqlOperation
 from cagebounty.config.loader import (
     ConfigError,
     compute_config_digest,
@@ -422,6 +423,31 @@ def build_parser() -> argparse.ArgumentParser:
             "Optional object field name used to locate the unique matching element by "
             "{resource_id} inside a JSON array."
         ),
+    )
+    p_init.add_argument(
+        "--graphql-operation-name",
+        default=None,
+        help="GraphQL operation name (enables GraphQL POST envelope and field-level authz).",
+    )
+    p_init.add_argument(
+        "--graphql-query",
+        default=None,
+        help="GraphQL query/mutation document (requires --graphql-operation-name).",
+    )
+    p_init.add_argument(
+        "--graphql-variables",
+        default=None,
+        help="GraphQL variables JSON object (e.g. '{\"id\": \"{resource_id}\"}').",
+    )
+    p_init.add_argument(
+        "--graphql-mutation",
+        action="store_true",
+        help="Opt-in for GraphQL mutation (requires --canary-attestation).",
+    )
+    p_init.add_argument(
+        "--canary-attestation",
+        default=None,
+        help="Human attestation that target is an isolated synthetic canary (for mutations).",
     )
     p_init.add_argument(
         "--live",
@@ -987,6 +1013,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated statuses confirming unauthenticated denial (default: 401,403).",
     )
     p_bfla_init.add_argument(
+        "--graphql-operation-name",
+        default=None,
+        help="GraphQL operation name for BFLA over POST /graphql.",
+    )
+    p_bfla_init.add_argument(
+        "--graphql-query",
+        default=None,
+        help="GraphQL query/mutation text (requires --graphql-operation-name).",
+    )
+    p_bfla_init.add_argument(
+        "--graphql-variables",
+        default=None,
+        help="Optional GraphQL variables JSON object.",
+    )
+    p_bfla_init.add_argument(
+        "--graphql-mutation",
+        action="store_true",
+        help="Opt-in for GraphQL mutation (requires --canary-attestation).",
+    )
+    p_bfla_init.add_argument(
         "--force",
         action="store_true",
         help="Overwrite --output if it already exists.",
@@ -1110,6 +1156,28 @@ def _cmd_init(args: argparse.Namespace) -> int:
             if args.error_content_types is not None
             else None
         )
+        gql_op: GraphqlOperation | None = None
+        gql_contract: GraphqlFieldAuthContract | None = None
+        if args.graphql_operation_name is not None or args.graphql_query is not None:
+            if not args.graphql_operation_name or not args.graphql_query:
+                raise ValueError(
+                    "--graphql-operation-name and --graphql-query must be specified together"
+                )
+            gql_vars = (
+                parse_body_template_json(args.graphql_variables)
+                if args.graphql_variables is not None
+                else {}
+            )
+            gql_op = GraphqlOperation(
+                operation_type="mutation" if args.graphql_mutation else "query",
+                operation_name=args.graphql_operation_name,
+                query=args.graphql_query,
+                variables_template=gql_vars,
+                allow_mutation=args.graphql_mutation,
+                canary_resource_attestation=args.canary_attestation,
+            )
+            gql_contract = GraphqlFieldAuthContract()
+
         template = build_test_case_template(
             name=args.name,
             port=args.port,
@@ -1132,7 +1200,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             disproven_empty_root_array=args.disproven_empty_root_array,
             array_lookup_path=args.array_lookup_path,
             array_lookup_id_field=args.array_lookup_id_field,
-            method=args.method,
+            method="POST" if gql_op is not None else args.method,
             auth_scheme=args.auth_scheme,
             auth_header_name=args.auth_header_name,
             auth_cookie_name=args.auth_cookie_name,
@@ -1143,6 +1211,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
             extra_headers=extra_headers,
             query_template=query_template,
             request_body_template=body_template,
+            graphql_operation=gql_op,
+            graphql_contract=gql_contract,
             response_mode=args.response_mode,
             expected_content_type_prefix=args.expected_content_type,
             error_content_type_prefixes=error_content_types,
@@ -2247,13 +2317,35 @@ def _cmd_bfla_init(args: argparse.Namespace) -> int:
             if args.unauth_statuses
             else (401, 403)
         )
+        gql_op: GraphqlOperation | None = None
+        gql_contract: GraphqlFieldAuthContract | None = None
+        if args.graphql_operation_name is not None or args.graphql_query is not None:
+            if not args.graphql_operation_name or not args.graphql_query:
+                raise ValueError(
+                    "--graphql-operation-name and --graphql-query must be specified together"
+                )
+            gql_vars = (
+                parse_body_template_json(args.graphql_variables)
+                if args.graphql_variables is not None
+                else {}
+            )
+            gql_op = GraphqlOperation(
+                operation_type="mutation" if args.graphql_mutation else "query",
+                operation_name=args.graphql_operation_name,
+                query=args.graphql_query,
+                variables_template=gql_vars,
+                allow_mutation=args.graphql_mutation,
+                canary_resource_attestation=args.canary_attestation,
+            )
+            gql_contract = GraphqlFieldAuthContract()
+
         tc = build_bfla_test_case_template(
             name=args.name,
             port=args.port,
             target_mode="live" if args.live else "local",
             target_origin=args.target_origin,
             operation_path=args.operation_path,
-            method=args.method,
+            method="POST" if gql_op is not None else args.method,
             privileged_role_name=args.privileged_role,
             privileged_identity_ref=args.privileged_identity_ref,
             low_privilege_role_name=args.low_privilege_role,
@@ -2270,6 +2362,8 @@ def _cmd_bfla_init(args: argparse.Namespace) -> int:
             extra_headers=extra_headers,
             denied_expected_statuses=denied_statuses,
             unauthenticated_expected_statuses=unauth_statuses,
+            graphql_operation=gql_op,
+            graphql_contract=gql_contract,
         )
     except ValueError as exc:
         print(

@@ -30,10 +30,16 @@ from cagebounty.config.authoring import (
     parse_body_template_json,
     parse_content_types,
     parse_header_entries,
+    parse_json_field_path,
     parse_key_value_pairs,
     parse_query_params,
     parse_status_codes,
     promote_draft_to_live,
+)
+from cagebounty.config.bfla_schema import (
+    BflaConfigError,
+    build_bfla_test_case_template,
+    load_bfla_test_case,
 )
 from cagebounty.config.loader import (
     ConfigError,
@@ -88,6 +94,14 @@ from cagebounty.transport.httpx_transport import HttpxTransport
 from cagebounty.transport.interface import TransportLimits
 from cagebounty.verification.idor import diagnose_unresolved_run, summarize_json_structure
 from cagebounty.verification.verdicts import VerdictStatus
+from cagebounty.workflow.bfla_orchestrator import (
+    BflaExecutionResult,
+    BflaOrchestrator,
+    build_bfla_scope_policy,
+    execute_bfla_live_session,
+    render_bfla_disclosure_markdown,
+    render_bfla_dry_run_plan,
+)
 from cagebounty.workflow.live_runner import (
     execute_live_session,
     exit_code_for_live_outcome,
@@ -860,6 +874,197 @@ def build_parser() -> argparse.ArgumentParser:
         "--confirm",
         action="store_true",
         help="Explicitly confirm deletion of selected local evidence.",
+    )
+
+    p_bfla_init = sub.add_parser(
+        "bfla-init",
+        help=(
+            "Generate a strictly validated BFLA (Broken Function Level Authorization) "
+            "TestCase JSON file."
+        ),
+    )
+    p_bfla_init.add_argument("--output", type=Path, required=True, help="Output JSON path.")
+    p_bfla_init.add_argument(
+        "--port", type=int, default=8765, help="Local 127.0.0.1 port (default: 8765)."
+    )
+    p_bfla_init.add_argument(
+        "--live",
+        action="store_true",
+        help="Create a live BFLA test case targeting --target-origin (https://...).",
+    )
+    p_bfla_init.add_argument(
+        "--target-origin",
+        default=None,
+        help="Explicit https:// origin when --live is set.",
+    )
+    p_bfla_init.add_argument(
+        "--name",
+        default="Local BFLA admin operation check",
+        help="Human-readable BFLA test-case name.",
+    )
+    p_bfla_init.add_argument(
+        "--operation-path",
+        default="/api/v1/admin/audit-summary",
+        help="Privileged endpoint path (default: /api/v1/admin/audit-summary).",
+    )
+    p_bfla_init.add_argument(
+        "--method",
+        choices=("GET", "POST", "PUT", "PATCH", "DELETE"),
+        default="GET",
+        help=(
+            "HTTP method (PUT/PATCH/DELETE require --allow-state-changing + --canary-attestation)."
+        ),
+    )
+    p_bfla_init.add_argument(
+        "--privileged-role", default="admin", help="Privileged role name (default: admin)."
+    )
+    p_bfla_init.add_argument(
+        "--privileged-identity-ref",
+        default="CAGEBOUNTY_ADMIN_TOKEN",
+        help="Runtime env var for privileged role (default: CAGEBOUNTY_ADMIN_TOKEN).",
+    )
+    p_bfla_init.add_argument(
+        "--low-privilege-role", default="member", help="Low-privilege role name (default: member)."
+    )
+    p_bfla_init.add_argument(
+        "--low-privilege-identity-ref",
+        default="CAGEBOUNTY_MEMBER_TOKEN",
+        help="Runtime env var for low-privilege role (default: CAGEBOUNTY_MEMBER_TOKEN).",
+    )
+    p_bfla_init.add_argument(
+        "--auth-scheme",
+        choices=("bearer", "header", "cookie"),
+        default="bearer",
+        help="Authentication scheme for both roles (default: bearer).",
+    )
+    p_bfla_init.add_argument("--auth-header-name", default=None, help="Custom auth header name.")
+    p_bfla_init.add_argument("--auth-cookie-name", default=None, help="Auth cookie name.")
+    p_bfla_init.add_argument(
+        "--privileged-marker",
+        default="SYNTH_ADMIN_AUDIT_MARKER_001",
+        help="Synthetic marker expected in privileged response.",
+    )
+    p_bfla_init.add_argument(
+        "--marker-path",
+        default="admin.marker",
+        help="Dot-separated JSON path to privileged marker (default: admin.marker).",
+    )
+    p_bfla_init.add_argument(
+        "--query-param",
+        action="append",
+        default=None,
+        help="Repeatable query parameter key=value.",
+    )
+    p_bfla_init.add_argument(
+        "--body-json",
+        default=None,
+        help="JSON object request body for POST/PUT/PATCH.",
+    )
+    p_bfla_init.add_argument(
+        "--extra-header",
+        action="append",
+        default=None,
+        help="Repeatable non-secret auxiliary header Name:Value.",
+    )
+    p_bfla_init.add_argument(
+        "--allow-state-changing",
+        action="store_true",
+        help="Explicit opt-in for PUT/PATCH/DELETE (requires --canary-attestation).",
+    )
+    p_bfla_init.add_argument(
+        "--canary-attestation",
+        default=None,
+        help="Human attestation that the target resource is an isolated synthetic canary.",
+    )
+    p_bfla_init.add_argument(
+        "--denied-statuses",
+        default=None,
+        help="Comma-separated statuses confirming low-privilege denial (default: 401,403,404).",
+    )
+    p_bfla_init.add_argument(
+        "--unauth-statuses",
+        default=None,
+        help="Comma-separated statuses confirming unauthenticated denial (default: 401,403).",
+    )
+    p_bfla_init.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite --output if it already exists.",
+    )
+
+    p_bfla_run = sub.add_parser(
+        "bfla-run",
+        help="Execute a deterministic three-control local BFLA test case against 127.0.0.1.",
+    )
+    p_bfla_run.add_argument(
+        "--config", type=Path, required=True, help="Path to BflaTestCase JSON file."
+    )
+    p_bfla_run.add_argument(
+        "--authorized-port",
+        type=int,
+        default=None,
+        help="Explicitly authorized local 127.0.0.1 target port.",
+    )
+    p_bfla_run.add_argument(
+        "--mock-mode",
+        choices=("vulnerable", "secure"),
+        default=None,
+        help="Start the bundled local mock server for this BFLA run in vulnerable or secure mode.",
+    )
+    p_bfla_run.add_argument(
+        "--disclosure-output",
+        type=Path,
+        default=None,
+        help="Optional Markdown file path to export a redacted BFLA disclosure report.",
+    )
+    p_bfla_run.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite --disclosure-output if it already exists.",
+    )
+
+    p_bfla_live = sub.add_parser(
+        "bfla-run-live",
+        help=(
+            "Execute a live BFLA test case under Gate 1-7 controls "
+            "(defaults to zero-network dry-run; requires --execute --approve-plan <DIGEST>)."
+        ),
+    )
+    p_bfla_live.add_argument(
+        "--config", type=Path, required=True, help="Path to live BflaTestCase JSON file."
+    )
+    p_bfla_live.add_argument(
+        "--program-policy",
+        type=Path,
+        required=True,
+        help="Path to human-authored AuthorizedProgramPolicy JSON.",
+    )
+    p_bfla_live.add_argument(
+        "--execute",
+        action="store_true",
+        help="Execute the live BFLA plan after matching --approve-plan.",
+    )
+    p_bfla_live.add_argument(
+        "--approve-plan",
+        default=None,
+        help="Exact SHA-256 Plan Digest printed by dry-run.",
+    )
+    p_bfla_live.add_argument(
+        "--kill-switch-file",
+        type=Path,
+        default=None,
+        help="Optional emergency-stop file path.",
+    )
+    p_bfla_live.add_argument(
+        "--disclosure-output",
+        type=Path,
+        default=None,
+        help="Optional Markdown path to export a redacted BFLA disclosure report.",
+    )
+    p_bfla_live.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite --disclosure-output if it already exists.",
     )
 
     return parser
@@ -2000,6 +2205,256 @@ def _cmd_run_live_suite(
     return exit_code_for_live_suite_outcome(outcome)
 
 
+def _print_bfla_summary(result: BflaExecutionResult) -> None:
+    print(f"Run ID        : {result.run.id}")
+    print(f"State         : {result.run.state.value}")
+    print(f"Verdict       : {result.verdict.status.value}")
+    print(f"Rule ID       : {result.verdict.rule_id}")
+    print(f"Reason codes  : {', '.join(result.verdict.reason_codes)}")
+    if result.run.failure_reason is not None:
+        safe_reason = sanitize_untrusted_text(Redactor().redact_text(result.run.failure_reason))
+        print(f"Failure note  : {safe_reason}")
+    for item in result.evidence_items:
+        rec = item.record
+        status_str = "ERROR" if rec.response_status is None else str(rec.response_status)
+        shape = sanitize_untrusted_text(summarize_json_structure(item.body_bytes))
+        print(
+            f"  [{rec.sequence_number}] {rec.control_type.value:<24} "
+            f"status={status_str:<5} duration={rec.duration_ms}ms "
+            f"shape={shape} digest={rec.record_digest[:16]}..."
+        )
+
+
+def _bfla_exit_code(result: BflaExecutionResult) -> int:
+    if result.verdict.status in (VerdictStatus.CONFIRMED, VerdictStatus.DISPROVEN):
+        return 0
+    return 1
+
+
+def _cmd_bfla_init(args: argparse.Namespace) -> int:
+    try:
+        marker_path = parse_json_field_path(args.marker_path)
+        query_params = parse_query_params(args.query_param) if args.query_param else None
+        body_json = parse_body_template_json(args.body_json) if args.body_json else None
+        extra_headers = parse_header_entries(args.extra_header) if args.extra_header else None
+        denied_statuses = (
+            parse_status_codes(args.denied_statuses)
+            if args.denied_statuses
+            else (401, 403, 404)
+        )
+        unauth_statuses = (
+            parse_status_codes(args.unauth_statuses)
+            if args.unauth_statuses
+            else (401, 403)
+        )
+        tc = build_bfla_test_case_template(
+            name=args.name,
+            port=args.port,
+            target_mode="live" if args.live else "local",
+            target_origin=args.target_origin,
+            operation_path=args.operation_path,
+            method=args.method,
+            privileged_role_name=args.privileged_role,
+            privileged_identity_ref=args.privileged_identity_ref,
+            low_privilege_role_name=args.low_privilege_role,
+            low_privilege_identity_ref=args.low_privilege_identity_ref,
+            auth_scheme=args.auth_scheme,
+            auth_header_name=args.auth_header_name,
+            auth_cookie_name=args.auth_cookie_name,
+            privileged_marker=args.privileged_marker,
+            privileged_marker_json_path=marker_path,
+            query_params=query_params,
+            request_body=body_json,
+            allow_state_changing_operation=args.allow_state_changing,
+            canary_resource_attestation=args.canary_attestation,
+            extra_headers=extra_headers,
+            denied_expected_statuses=denied_statuses,
+            unauthenticated_expected_statuses=unauth_statuses,
+        )
+    except ValueError as exc:
+        print(
+            f"Error: invalid BFLA parameters: {Redactor().redact_and_sanitize(str(exc))}",
+            file=sys.stderr,
+        )
+        return 2
+
+    serialized = json.dumps(tc.model_dump(mode="json"), indent=2) + "\n"
+    try:
+        _atomic_write_text(args.output, serialized, force=args.force, mode=0o600)
+    except OSError as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    print(
+        f"Initialized {tc.target_mode} BFLA test case ({tc.method} {tc.operation_path}) at "
+        f"{sanitize_untrusted_text(args.output)} targeting {tc.target_origin}"
+    )
+    return 0
+
+
+def _cmd_bfla_run(
+    *,
+    config_path: Path,
+    authorized_port: int | None,
+    mock_mode: str | None,
+    disclosure_output: Path | None,
+    force: bool,
+) -> int:
+    try:
+        tc = load_bfla_test_case(config_path)
+    except BflaConfigError as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    if tc.target_mode != "local":
+        print(
+            "Error: bfla-run executes only local BFLA cases; use bfla-run-live for live targets.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if disclosure_output is not None:
+        if disclosure_output.is_symlink():
+            print(
+                f"Error: refusing symlinked disclosure output: {disclosure_output}",
+                file=sys.stderr,
+            )
+            return 2
+        if disclosure_output.exists() and not force:
+            print(
+                f"Error: {disclosure_output} already exists. Pass --force to overwrite.",
+                file=sys.stderr,
+            )
+            return 2
+
+    if mock_mode is None and authorized_port is None:
+        print(
+            "Error: specify either --authorized-port <PORT> or --mock-mode <vulnerable|secure>.",
+            file=sys.stderr,
+        )
+        return 2
+
+    mock_ctx: contextlib.AbstractContextManager[LocalMockServer | None]
+    if mock_mode is not None:
+        try:
+            creds = load_runtime_credentials(
+                tc.privileged_role.identity_ref,
+                tc.low_privilege_role.identity_ref,
+                auth_scheme=tc.privileged_role.auth_profile.scheme,
+            )
+        except MissingCredentialError as exc:
+            print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+            return 2
+        mode_enum = MockMode.VULNERABLE_IDOR if mock_mode == "vulnerable" else MockMode.SECURE
+        mock_cfg = MockTargetConfig(
+            mode=mode_enum,
+            token_a=creds.secret_a,
+            token_b=creds.secret_b,
+            resource_a_id="admin-res-a",
+            resource_b_id="member-res-b",
+            marker_a=tc.privileged_marker,
+            marker_b=f"{tc.privileged_marker}-low",
+            port=tc.target_port,
+            auth_scheme=tc.privileged_role.auth_profile.scheme,
+            auth_header_name=tc.privileged_role.auth_profile.header_name,
+            auth_cookie_name=tc.privileged_role.auth_profile.cookie_name,
+        )
+        mock_ctx = LocalMockServer(mock_cfg)
+        effective_port = tc.target_port
+    else:
+        assert authorized_port is not None
+        mock_ctx = contextlib.nullcontext(None)
+        effective_port = authorized_port
+
+    try:
+        policy = build_bfla_scope_policy(tc, authorized_mock_port=effective_port)
+        with (
+            mock_ctx,
+            HttpxTransport(
+                scope_policy=policy,
+                limits=TransportLimits(max_response_bytes=tc.bfla_contract.max_response_bytes),
+            ) as transport,
+        ):
+            result = BflaOrchestrator(scope_policy=policy, transport=transport).execute(tc)
+    except (PolicyViolation, OSError, ValueError) as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    _print_bfla_summary(result)
+    if disclosure_output is not None:
+        md = render_bfla_disclosure_markdown(tc, result)
+        try:
+            _atomic_write_text(disclosure_output, md, force=force, mode=0o600)
+        except OSError as exc:
+            print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+            return 2
+        print(f"Exported BFLA disclosure report to {sanitize_untrusted_text(disclosure_output)}")
+    return _bfla_exit_code(result)
+
+
+def _cmd_bfla_run_live(
+    *,
+    config_path: Path,
+    program_policy_path: Path,
+    execute: bool,
+    approve_plan: str | None,
+    kill_switch_file: Path | None,
+    disclosure_output: Path | None,
+    force: bool,
+    data_dir: Path,
+) -> int:
+    try:
+        tc = load_bfla_test_case(config_path)
+        program_policy = load_program_policy(program_policy_path)
+    except (BflaConfigError, PolicyViolation) as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    if disclosure_output is not None:
+        if disclosure_output.is_symlink():
+            print(
+                f"Error: refusing symlinked disclosure output: {disclosure_output}",
+                file=sys.stderr,
+            )
+            return 2
+        if disclosure_output.exists() and not force:
+            print(
+                f"Error: {disclosure_output} already exists. Pass --force to overwrite.",
+                file=sys.stderr,
+            )
+            return 2
+
+    try:
+        plan, result, audit_path = execute_bfla_live_session(
+            test_case=tc,
+            program_policy=program_policy,
+            data_dir=data_dir,
+            execute=execute,
+            approved_plan_digest=approve_plan,
+            kill_switch_file=kill_switch_file,
+        )
+    except (PolicyViolation, AuditLogError, OSError, ValueError) as exc:
+        print(f"Policy/Live error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    if result is None:
+        print(render_bfla_dry_run_plan(plan), end="")
+        print(f"Audit Log         : {audit_path}")
+        return 0
+
+    _print_bfla_summary(result)
+    print(f"Audit Log     : {audit_path}")
+    if disclosure_output is not None:
+        md = render_bfla_disclosure_markdown(tc, result)
+        try:
+            _atomic_write_text(disclosure_output, md, force=force, mode=0o600)
+        except OSError as exc:
+            print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+            return 2
+        print(f"Exported BFLA disclosure report to {sanitize_untrusted_text(disclosure_output)}")
+    return _bfla_exit_code(result)
+
+
 def _cmd_audit_verify(*, data_dir: Path) -> int:
     audit_path = data_dir / "audit.jsonl"
     result = verify_audit_log(audit_path)
@@ -2060,6 +2515,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_dir=args.output_dir,
             acknowledge_markers_reviewed=args.acknowledge_markers_reviewed,
             force=args.force,
+        )
+    if args.command == "bfla-init":
+        return _cmd_bfla_init(args)
+    if args.command == "bfla-run":
+        return _cmd_bfla_run(
+            config_path=args.config,
+            authorized_port=args.authorized_port,
+            mock_mode=args.mock_mode,
+            disclosure_output=args.disclosure_output,
+            force=args.force,
+        )
+    if args.command == "bfla-run-live":
+        return _cmd_bfla_run_live(
+            config_path=args.config,
+            program_policy_path=args.program_policy,
+            execute=args.execute,
+            approve_plan=args.approve_plan,
+            kill_switch_file=args.kill_switch_file,
+            disclosure_output=args.disclosure_output,
+            force=args.force,
+            data_dir=data_dir,
         )
     if args.command == "audit-verify":
         return _cmd_audit_verify(data_dir=data_dir)

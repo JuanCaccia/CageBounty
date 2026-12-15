@@ -11,7 +11,6 @@ from urllib.parse import urlsplit
 
 from cagebounty.config.schema import (
     MAX_REQUEST_BODY_BYTES,
-    HttpMethod,
     TestCase,
     validate_path_template,
     validate_query_template,
@@ -76,7 +75,7 @@ class AuthorizedRequest:
     Headers and body are excluded from repr/str to prevent runtime credential leakage.
     """
 
-    method: HttpMethod
+    method: str
     scheme: str
     host: str
     port: int
@@ -225,6 +224,10 @@ def _validate_and_freeze_headers(
     return tuple(frozen)
 
 
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+_BFLA_OPT_IN_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+
+
 class ScopePolicy:
     """Fail-closed local policy authorizing exclusively http://127.0.0.1:<authorized_port>."""
 
@@ -233,9 +236,10 @@ class ScopePolicy:
         *,
         authorized_port: int,
         allowed_paths: tuple[str, ...],
-        allowed_methods: tuple[HttpMethod, ...] = ("GET",),
+        allowed_methods: tuple[str, ...] = ("GET",),
         allowed_query_template: Mapping[str, str] | None = None,
         allow_request_body: bool = False,
+        allow_state_changing_methods: bool = False,
         max_request_body_bytes: int = MAX_REQUEST_BODY_BYTES,
         allowed_cookie_names: tuple[str, ...] | None = None,
     ) -> None:
@@ -252,12 +256,15 @@ class ScopePolicy:
             validated_paths = tuple(validate_path_template(p) for p in allowed_paths)
         except (TypeError, ValueError) as exc:
             raise PolicyViolation(f"Invalid allowed_paths entry: {exc}") from exc
-        if not allowed_methods or any(m not in ("GET", "POST") for m in allowed_methods):
+        permitted_set = _BFLA_OPT_IN_METHODS if allow_state_changing_methods else {"GET", "POST"}
+        if not allowed_methods or any(m not in permitted_set for m in allowed_methods):
             raise PolicyViolation("Local ScopePolicy only permits HTTP GET or opt-in POST")
-        if "POST" in allowed_methods and not allow_request_body:
-            raise PolicyViolation("HTTP POST requires explicit allow_request_body=True")
-        if allow_request_body and "POST" not in allowed_methods:
-            raise PolicyViolation("allow_request_body=True requires POST in allowed_methods")
+        if any(m in _BODY_METHODS for m in allowed_methods) and not allow_request_body:
+            raise PolicyViolation("HTTP POST/PUT/PATCH requires explicit allow_request_body=True")
+        if allow_request_body and not any(m in _BODY_METHODS for m in allowed_methods):
+            raise PolicyViolation(
+                "allow_request_body=True requires POST/PUT/PATCH in allowed_methods"
+            )
         if (
             isinstance(max_request_body_bytes, bool)
             or not isinstance(max_request_body_bytes, int)
@@ -333,7 +340,7 @@ class ScopePolicy:
         expected_url = f"{base_url}?{request.query}" if request.query else base_url
         body_ok = (
             request.body is None
-            if request.method == "GET"
+            if request.method in ("GET", "DELETE")
             else (
                 self._allow_request_body
                 and isinstance(request.body, bytes)
@@ -355,14 +362,17 @@ class ScopePolicy:
 
     def authorize(self, intent: RequestIntent) -> AuthorizedRequest:
         """Validate intent pre-DNS/pre-network and mint an AuthorizedRequest or raise."""
-        if intent.method not in ("GET", "POST") or intent.method not in self._allowed_methods:
+        if (
+            intent.method not in _BFLA_OPT_IN_METHODS
+            or intent.method not in self._allowed_methods
+        ):
             raise PolicyViolation(f"HTTP method {intent.method!r} is not permitted by ScopePolicy")
 
-        method: HttpMethod = "POST" if intent.method == "POST" else "GET"
+        method: str = intent.method
         validated_body: bytes | None = None
-        if method == "GET":
+        if method in ("GET", "DELETE"):
             if intent.body is not None:
-                raise PolicyViolation("Request bodies are not permitted on GET requests")
+                raise PolicyViolation(f"Request bodies are not permitted on {method} requests")
         else:
             if not self._allow_request_body:
                 raise PolicyViolation("Request bodies are not enabled in this ScopePolicy")
@@ -430,13 +440,13 @@ class ScopePolicy:
             intent.headers,
             allowed_cookie_names=self._allowed_cookie_names,
         )
-        if method == "POST":
+        if method in _BODY_METHODS:
             ct_values = [val for name, val in frozen_headers if name.lower() == "content-type"]
             if len(ct_values) != 1 or ct_values[0].split(";", 1)[0].strip().lower() != (
                 "application/json"
             ):
                 raise PolicyViolation(
-                    "Authorized POST requests must set Content-Type: application/json"
+                    f"Authorized {method} requests must set Content-Type: application/json"
                 )
 
         canonical_url = (

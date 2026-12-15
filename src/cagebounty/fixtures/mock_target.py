@@ -482,6 +482,25 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
         format_kind = "object"
         resource_id: str | None = None
 
+        if parsed.path == "/api/v1/admin/audit-summary" and not parsed.query:
+            identity = self._authenticate(config)
+            if identity is None:
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            if identity == "identity_b" and config.mode is MockMode.SECURE:
+                self._send_json(403, {"error": "forbidden_admin_only"})
+                return
+            self._send_json(
+                200,
+                {
+                    "admin": {
+                        "operation": "audit_summary",
+                        "marker": config.marker_a,
+                    }
+                },
+            )
+            return
+
         if parsed.query:
             if parsed.path == "/api/v1/resource":
                 qs = parse_qs(parsed.query, strict_parsing=False)
@@ -525,6 +544,32 @@ class _MockRequestHandler(BaseHTTPRequestHandler):
             identity=identity,
             resource_id=resource_id,
             format_kind=format_kind,
+        )
+
+    def do_DELETE(self) -> None:
+        config = self.server.mock_config
+        self._record_request_metrics()
+
+        parsed = urlsplit(self.path)
+        if parsed.path != "/api/v1/admin/canary" or parsed.query:
+            self._send_json(404, {"error": "not_found"})
+            return
+
+        identity = self._authenticate(config)
+        if identity is None:
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        if identity == "identity_b" and config.mode is MockMode.SECURE:
+            self._send_json(403, {"error": "forbidden_admin_only"})
+            return
+        self._send_json(
+            200,
+            {
+                "admin": {
+                    "deleted": "canary",
+                    "marker": config.marker_a,
+                }
+            },
         )
 
     def do_POST(self) -> None:

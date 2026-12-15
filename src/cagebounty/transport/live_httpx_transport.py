@@ -110,7 +110,7 @@ class LiveHttpxTransport:
             raise PolicyViolation("LiveHttpxTransport requires a pre-validated pinned_ip")
         body_ok = (
             authorized_request.body is None
-            if authorized_request.method == "GET"
+            if authorized_request.method in ("GET", "DELETE")
             else (
                 isinstance(authorized_request.body, bytes)
                 and 0 < len(authorized_request.body) <= MAX_REQUEST_BODY_BYTES

@@ -27,11 +27,14 @@ def _require_aware_datetime(value: datetime | None) -> datetime | None:
 
 
 class ControlType(StrEnum):
-    """Fixed three-control IDOR workflow types."""
+    """Fixed deterministic control types for IDOR (BOLA) and BFLA workflows."""
 
     POSITIVE = "POSITIVE"
     NEGATIVE = "NEGATIVE"
     CROSS_IDENTITY = "CROSS_IDENTITY"
+    PRIVILEGED_POSITIVE = "PRIVILEGED_POSITIVE"
+    UNAUTHENTICATED = "UNAUTHENTICATED"
+    LOW_PRIVILEGE_CROSS_ROLE = "LOW_PRIVILEGE_CROSS_ROLE"
 
 
 class RunState(StrEnum):

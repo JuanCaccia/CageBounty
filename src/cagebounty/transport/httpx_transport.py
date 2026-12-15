@@ -103,7 +103,7 @@ class HttpxTransport:
         )
         body_ok = (
             authorized_request.body is None
-            if authorized_request.method == "GET"
+            if authorized_request.method in ("GET", "DELETE")
             else (
                 isinstance(authorized_request.body, bytes)
                 and 0 < len(authorized_request.body) <= MAX_REQUEST_BODY_BYTES
@@ -111,7 +111,7 @@ class HttpxTransport:
         )
         # Defense-in-depth re-assertion of local destination invariants prior to socket I/O.
         if (
-            authorized_request.method not in ("GET", "POST")
+            authorized_request.method not in ("GET", "POST", "PUT", "PATCH", "DELETE")
             or authorized_request.scheme != "http"
             or authorized_request.host != "127.0.0.1"
             or authorized_request.port != self._scope_policy.authorized_port

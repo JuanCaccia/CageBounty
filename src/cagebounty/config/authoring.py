@@ -6,7 +6,7 @@ import json
 import re
 import secrets
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 from cagebounty.config.schema import (
     AuthProfile,
@@ -204,11 +204,19 @@ def build_test_case_template(
     response_mode: ResponseMode = "json_path",
     expected_content_type_prefix: str = "application/json",
     error_content_type_prefixes: tuple[str, ...] | None = None,
+    target_mode: Literal["local", "live"] = "local",
+    target_origin: str | None = None,
     schema_version: int | None = None,
 ) -> TestCase:
-    """Build and strictly validate a local-only (127.0.0.1) v1 or v2 TestCase template."""
-    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
-        raise ValueError("port must be an integer between 1 and 65535")
+    """Build and strictly validate a local (v1/v2) or live HTTPS (v3) TestCase template."""
+    if target_mode == "live":
+        if not target_origin:
+            raise ValueError("target_mode='live' requires an explicit https:// target_origin")
+        resolved_origin = target_origin
+    else:
+        if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+            raise ValueError("port must be an integer between 1 and 65535")
+        resolved_origin = target_origin or f"http://127.0.0.1:{port}"
 
     parsed_marker_path = parse_json_field_path(marker_json_path)
     parsed_id_path = (
@@ -270,11 +278,14 @@ def build_test_case_template(
         or (parsed_id_path is not None and any(isinstance(seg, int) for seg in parsed_id_path))
         or "{resource_id}" not in path_template
     )
-    effective_version = (
-        schema_version if schema_version is not None else (2 if uses_v2_features else 1)
-    )
-    if effective_version not in (1, 2):
-        raise ValueError("schema_version must be 1 or 2")
+    if target_mode == "live":
+        effective_version = 3 if schema_version is None else schema_version
+    else:
+        effective_version = (
+            schema_version if schema_version is not None else (2 if uses_v2_features else 1)
+        )
+    if effective_version not in (1, 2, 3):
+        raise ValueError("schema_version must be 1, 2, or 3")
 
     resolved_marker_a = (
         marker_a
@@ -289,8 +300,9 @@ def build_test_case_template(
 
     payload: dict[str, Any] = {
         "schema_version": effective_version,
+        "target_mode": target_mode,
         "name": name,
-        "target_origin": f"http://127.0.0.1:{port}",
+        "target_origin": resolved_origin,
         "allowed_paths": [path_template],
         "resource_path_template": path_template,
         "allowed_methods": [method],
@@ -303,7 +315,7 @@ def build_test_case_template(
         "marker_b": resolved_marker_b,
         "fixture_contract": contract.model_dump(),
     }
-    if effective_version == 2:
+    if effective_version >= 2:
         payload["auth_profile"] = auth_profile.model_dump()
         if extra_headers:
             payload["extra_headers"] = dict(extra_headers)
@@ -314,3 +326,44 @@ def build_test_case_template(
             payload["request_body_template"] = dict(request_body_template)
 
     return TestCase.model_validate(payload)
+
+
+def _is_unreviewed_placeholder_marker(marker: str) -> bool:
+    return (
+        marker in (_DEFAULT_MARKER_A, _DEFAULT_MARKER_B)
+        or marker.endswith("_REPLACE_ME")
+        or marker.startswith("SYNTH_MARKER_A_")
+        or marker.startswith("SYNTH_MARKER_B_")
+    )
+
+
+def promote_draft_to_live(
+    draft: TestCase,
+    *,
+    target_origin: str,
+    program_policy: Any,
+    acknowledge_markers_reviewed: bool = False,
+) -> TestCase:
+    """Promote a reviewed local TestCase draft to a policy-validated schema_version=3 live case."""
+    from cagebounty.policy.live_scope import AuthorizedProgramPolicy, LiveScopePolicy
+
+    if not isinstance(program_policy, AuthorizedProgramPolicy):
+        raise ValueError("promote_draft_to_live requires a validated AuthorizedProgramPolicy")
+    if not acknowledge_markers_reviewed and (
+        _is_unreviewed_placeholder_marker(draft.marker_a)
+        or _is_unreviewed_placeholder_marker(draft.marker_b)
+    ):
+        raise ValueError(
+            "Draft still contains auto-generated/placeholder markers; review and set real "
+            "synthetic test-account markers (or pass --acknowledge-markers-reviewed) before "
+            "promoting to live."
+        )
+
+    raw = draft.model_dump(mode="python")
+    raw["schema_version"] = 3
+    raw["target_mode"] = "live"
+    raw["target_origin"] = target_origin
+    live_tc = TestCase.model_validate(raw)
+    # Fail-closed static validation against AuthorizedProgramPolicy (zero DNS/network).
+    LiveScopePolicy(program_policy=program_policy, test_case=live_tc)
+    return live_tc

@@ -21,6 +21,7 @@ from cagebounty.ai.local_advisor import OfflineDeterministicAdvisor
 from cagebounty.authoring.capture_import import (
     CaptureImportError,
     import_capture_drafts,
+    import_dual_capture_drafts,
     render_capture_draft_json,
     render_capture_draft_text,
 )
@@ -32,6 +33,7 @@ from cagebounty.config.authoring import (
     parse_key_value_pairs,
     parse_query_params,
     parse_status_codes,
+    promote_draft_to_live,
 )
 from cagebounty.config.loader import (
     ConfigError,
@@ -90,6 +92,11 @@ from cagebounty.workflow.live_runner import (
     execute_live_session,
     exit_code_for_live_outcome,
     render_dry_run_plan,
+)
+from cagebounty.workflow.live_suite import (
+    execute_live_suite_session,
+    exit_code_for_live_suite_outcome,
+    render_live_suite_dry_run,
 )
 from cagebounty.workflow.models import RunExecutionResult
 from cagebounty.workflow.orchestrator import IdorOrchestrator
@@ -403,6 +410,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_init.add_argument(
+        "--live",
+        action="store_true",
+        help="Generate a schema_version=3 live-target TestCase (requires --target-origin https://).",
+    )
+    p_init.add_argument(
+        "--target-origin",
+        default=None,
+        help="Explicit https://<host>[:<port>] target origin when --live is passed.",
+    )
+    p_init.add_argument(
         "--force",
         action="store_true",
         help="Overwrite the output file if it already exists.",
@@ -534,15 +551,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_draft = sub.add_parser(
         "draft-from-capture",
         help=(
-            "Draft redacted TestCase v2 files from an offline HAR or Burp XML capture "
+            "Draft redacted TestCase v2 files from one or two (A/B) offline HAR/Burp XML captures "
             "(never persists secrets or enables live testing)."
         ),
     )
     p_draft.add_argument(
         "--file",
         type=Path,
-        required=True,
-        help="Path to local HAR (.har/.json) or Burp Suite XML (.xml) capture.",
+        default=None,
+        help="Path to a single local HAR (.har/.json) or Burp Suite XML (.xml) capture.",
+    )
+    p_draft.add_argument(
+        "--file-a",
+        type=Path,
+        default=None,
+        help="Identity A capture path for dual-HAR A/B diffing (requires --file-b).",
+    )
+    p_draft.add_argument(
+        "--file-b",
+        type=Path,
+        default=None,
+        help="Identity B capture path for dual-HAR A/B diffing (requires --file-a).",
     )
     p_draft.add_argument(
         "--target-port",
@@ -577,6 +606,112 @@ def build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Overwrite existing files in --output-dir or --output.",
+    )
+
+    p_promote = sub.add_parser(
+        "promote-to-live",
+        help=(
+            "Promote a reviewed local TestCase draft (or suite directory) to policy-validated "
+            "schema_version=3 live TestCase(s) without sending network traffic."
+        ),
+    )
+    p_promote.add_argument(
+        "--draft",
+        type=Path,
+        default=None,
+        help="Path to a single reviewed local TestCase JSON draft.",
+    )
+    p_promote.add_argument(
+        "--draft-dir",
+        type=Path,
+        default=None,
+        help="Directory containing suite.json and local TestCase drafts for batch promotion.",
+    )
+    p_promote.add_argument(
+        "--target-origin",
+        required=True,
+        help="Exact in-scope https://<host>[:<port>] origin authorized by --program-policy.",
+    )
+    p_promote.add_argument(
+        "--program-policy",
+        type=Path,
+        required=True,
+        help="Path to validated AuthorizedProgramPolicy JSON.",
+    )
+    p_promote.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output JSON path when promoting a single --draft.",
+    )
+    p_promote.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Output directory when promoting --draft-dir (writes live cases + suite.json).",
+    )
+    p_promote.add_argument(
+        "--acknowledge-markers-reviewed",
+        action="store_true",
+        help="Explicitly confirm synthetic markers were reviewed before live promotion.",
+    )
+    p_promote.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing output file(s).",
+    )
+
+    p_run_live_suite = sub.add_parser(
+        "run-live-suite",
+        help=(
+            "Execute a live suite under one AuthorizedProgramPolicy, shared rate budget, "
+            "and single SHA-256 Suite Plan Digest (dry-run by default)."
+        ),
+    )
+    p_run_live_suite.add_argument(
+        "--suite",
+        type=Path,
+        required=True,
+        help="Suite manifest JSON referencing schema_version=3 live TestCases.",
+    )
+    p_run_live_suite.add_argument(
+        "--program-policy",
+        type=Path,
+        required=True,
+        help="Path to human-attested AuthorizedProgramPolicy JSON.",
+    )
+    p_run_live_suite.add_argument(
+        "--execute",
+        action="store_true",
+        help="Execute the live suite after reviewing dry-run output (requires --approve-plan).",
+    )
+    p_run_live_suite.add_argument(
+        "--approve-plan",
+        default=None,
+        help="Exact SHA-256 Suite Plan Digest printed by the dry-run.",
+    )
+    p_run_live_suite.add_argument(
+        "--kill-switch-file",
+        type=Path,
+        default=None,
+        help="Optional emergency-stop file path; presence halts remaining cases immediately.",
+    )
+    p_run_live_suite.add_argument(
+        "--format",
+        choices=("text", "json", "markdown"),
+        default="text",
+        help="Summary output format after execution (default: text).",
+    )
+    p_run_live_suite.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output file path for executed suite summary.",
+    )
+    p_run_live_suite.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite --output if it already exists.",
     )
 
     p_init_policy = sub.add_parser(
@@ -806,6 +941,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
             response_mode=args.response_mode,
             expected_content_type_prefix=args.expected_content_type,
             error_content_type_prefixes=error_content_types,
+            target_mode="live" if args.live else "local",
+            target_origin=args.target_origin,
         )
     except ValueError as exc:
         safe_err = Redactor().redact_and_sanitize(str(exc))
@@ -819,8 +956,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
         print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
         return 2
 
+    mode_label = "live" if template.target_mode == "live" else "local"
     print(
-        f"Initialized local test case (schema v{template.schema_version}) at "
+        f"Initialized {mode_label} test case (schema v{template.schema_version}) at "
         f"{sanitize_untrusted_text(args.output)} targeting {template.target_origin}"
     )
     return 0
@@ -1349,8 +1487,10 @@ def _cmd_export(
 
 
 def _cmd_draft_from_capture(
-    source_file: Path,
+    source_file: Path | None,
     *,
+    file_a: Path | None = None,
+    file_b: Path | None = None,
     target_port: int | None,
     output_dir: Path | None,
     fmt: str,
@@ -1358,6 +1498,21 @@ def _cmd_draft_from_capture(
     force: bool,
     verbose: bool = False,
 ) -> int:
+    has_single = source_file is not None
+    has_dual = file_a is not None or file_b is not None
+    if has_single and has_dual:
+        print(
+            "Error: pass either --file <capture> OR both --file-a and --file-b, not both.",
+            file=sys.stderr,
+        )
+        return 2
+    if not has_single and (file_a is None or file_b is None):
+        print(
+            "Error: provide --file <capture>, or both --file-a <capA> and --file-b <capB>.",
+            file=sys.stderr,
+        )
+        return 2
+
     if output is not None:
         if output.is_symlink():
             print(f"Error: refusing to write draft report to symlink: {output}", file=sys.stderr)
@@ -1373,7 +1528,13 @@ def _cmd_draft_from_capture(
         return 2
 
     try:
-        report = import_capture_drafts(source_file, target_port=target_port)
+        if source_file is not None:
+            report = import_capture_drafts(source_file, target_port=target_port)
+            suite_stem = source_file.stem
+        else:
+            assert file_a is not None and file_b is not None
+            report = import_dual_capture_drafts(file_a, file_b, target_port=target_port)
+            suite_stem = f"{file_a.stem}-vs-{file_b.stem}"
     except (CaptureImportError, ValueError) as exc:
         print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
         return 2
@@ -1390,7 +1551,7 @@ def _cmd_draft_from_capture(
                 suite_entries.append(filename)
             suite_payload = {
                 "schema_version": 1,
-                "name": f"Drafted Suite ({source_file.stem})",
+                "name": f"Drafted Suite ({suite_stem})",
                 "test_cases": suite_entries,
             }
             _atomic_write_text(
@@ -1671,6 +1832,174 @@ def _cmd_run_live(
     return exit_code_for_live_outcome(outcome)
 
 
+def _cmd_promote_to_live(
+    *,
+    draft_path: Path | None,
+    draft_dir: Path | None,
+    target_origin: str,
+    program_policy_path: Path,
+    output: Path | None,
+    output_dir: Path | None,
+    acknowledge_markers_reviewed: bool,
+    force: bool,
+) -> int:
+    if (draft_path is None) == (draft_dir is None):
+        print(
+            "Error: provide exactly one of --draft <file> or --draft-dir <dir>.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        program_policy = load_program_policy(program_policy_path)
+    except PolicyViolation as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    if draft_path is not None:
+        if output is None:
+            print("Error: --output <file> is required when promoting --draft.", file=sys.stderr)
+            return 2
+        try:
+            draft = load_test_case(draft_path)
+            live_tc = promote_draft_to_live(
+                draft,
+                target_origin=target_origin,
+                program_policy=program_policy,
+                acknowledge_markers_reviewed=acknowledge_markers_reviewed,
+            )
+            serialized = json.dumps(live_tc.model_dump(mode="json"), indent=2) + "\n"
+            _atomic_write_text(output, serialized, force=force, mode=0o600)
+        except (ConfigError, PolicyViolation, ValueError, OSError) as exc:
+            print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+            return 2
+        print(
+            f"Promoted reviewed draft to live TestCase (schema v3) at "
+            f"{sanitize_untrusted_text(output)} targeting {live_tc.target_origin}"
+        )
+        return 0
+
+    assert draft_dir is not None
+    if output_dir is None:
+        print(
+            "Error: --output-dir <dir> is required when promoting --draft-dir.",
+            file=sys.stderr,
+        )
+        return 2
+    if output_dir.is_symlink():
+        print(f"Error: refusing symlinked output directory: {output_dir}", file=sys.stderr)
+        return 2
+
+    suite_path = draft_dir / "suite.json"
+    try:
+        manifest, loaded = load_test_suite(suite_path)
+        promoted_pairs: list[tuple[str, TestCase]] = []
+        for case_file, draft in loaded:
+            live_tc = promote_draft_to_live(
+                draft,
+                target_origin=target_origin,
+                program_policy=program_policy,
+                acknowledge_markers_reviewed=acknowledge_markers_reviewed,
+            )
+            promoted_pairs.append((case_file.name, live_tc))
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        suite_entries: list[str] = []
+        for filename, live_tc in promoted_pairs:
+            dest = output_dir / filename
+            body = json.dumps(live_tc.model_dump(mode="json"), indent=2) + "\n"
+            _atomic_write_text(dest, body, force=force, mode=0o600)
+            suite_entries.append(filename)
+        suite_payload = {
+            "schema_version": 1,
+            "name": f"Live Suite ({manifest.name})",
+            "test_cases": suite_entries,
+        }
+        _atomic_write_text(
+            output_dir / "suite.json",
+            json.dumps(suite_payload, indent=2) + "\n",
+            force=force,
+            mode=0o600,
+        )
+    except (ConfigError, PolicyViolation, ValueError, OSError) as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    print(
+        f"Promoted {len(promoted_pairs)} reviewed drafts to live suite at "
+        f"{sanitize_untrusted_text(output_dir)} targeting {target_origin}"
+    )
+    return 0
+
+
+def _cmd_run_live_suite(
+    *,
+    suite_path: Path,
+    program_policy_path: Path,
+    execute: bool,
+    approve_plan: str | None,
+    kill_switch_file: Path | None,
+    fmt: str,
+    output: Path | None,
+    force: bool,
+    data_dir: Path,
+) -> int:
+    if output is not None:
+        if output.is_symlink():
+            print(f"Error: refusing to write suite summary to symlink: {output}", file=sys.stderr)
+            return 2
+        if output.exists() and not force:
+            print(
+                f"Error: {output} already exists. Pass --force to overwrite.",
+                file=sys.stderr,
+            )
+            return 2
+
+    try:
+        manifest, cases = load_test_suite(suite_path)
+        program_policy = load_program_policy(program_policy_path)
+    except (ConfigError, PolicyViolation) as exc:
+        print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    try:
+        outcome = execute_live_suite_session(
+            suite_name=manifest.name,
+            cases=cases,
+            program_policy=program_policy,
+            data_dir=data_dir,
+            execute=execute,
+            approve_plan=approve_plan,
+            kill_switch_file=kill_switch_file,
+        )
+    except (PolicyViolation, AuditLogError, EvidenceStoreError, sqlite3.Error, OSError) as exc:
+        print(f"Policy/Live error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+        return 2
+
+    if not outcome.executed or outcome.suite_result is None:
+        print(render_live_suite_dry_run(outcome.dry_run_plan), end="")
+        print(f"Audit Log         : {outcome.audit_log_path}")
+        return 0
+
+    if fmt == "json":
+        rendered = render_suite_json(outcome.suite_result)
+    elif fmt == "markdown":
+        rendered = render_suite_markdown(outcome.suite_result)
+    else:
+        rendered = render_suite_text(outcome.suite_result)
+
+    if output is not None:
+        try:
+            _atomic_write_text(output, rendered, force=force, mode=0o600)
+        except OSError as exc:
+            print(f"Error: {Redactor().redact_and_sanitize(str(exc))}", file=sys.stderr)
+            return 2
+        print(f"Exported {fmt} live suite summary to {sanitize_untrusted_text(output)}")
+    else:
+        print(rendered, end="")
+    print(f"Audit Log     : {outcome.audit_log_path}")
+    return exit_code_for_live_suite_outcome(outcome)
+
+
 def _cmd_audit_verify(*, data_dir: Path) -> int:
     audit_path = data_dir / "audit.jsonl"
     result = verify_audit_log(audit_path)
@@ -1709,6 +2038,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             kill_switch_file=args.kill_switch_file,
             data_dir=data_dir,
         )
+    if args.command == "run-live-suite":
+        return _cmd_run_live_suite(
+            suite_path=args.suite,
+            program_policy_path=args.program_policy,
+            execute=args.execute,
+            approve_plan=args.approve_plan,
+            kill_switch_file=args.kill_switch_file,
+            fmt=args.format,
+            output=args.output,
+            force=args.force,
+            data_dir=data_dir,
+        )
+    if args.command == "promote-to-live":
+        return _cmd_promote_to_live(
+            draft_path=args.draft,
+            draft_dir=args.draft_dir,
+            target_origin=args.target_origin,
+            program_policy_path=args.program_policy,
+            output=args.output,
+            output_dir=args.output_dir,
+            acknowledge_markers_reviewed=args.acknowledge_markers_reviewed,
+            force=args.force,
+        )
     if args.command == "audit-verify":
         return _cmd_audit_verify(data_dir=data_dir)
     if args.command == "run-suite":
@@ -1743,6 +2095,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "draft-from-capture":
         return _cmd_draft_from_capture(
             args.file,
+            file_a=args.file_a,
+            file_b=args.file_b,
             target_port=args.target_port,
             output_dir=args.output_dir,
             fmt=args.format,

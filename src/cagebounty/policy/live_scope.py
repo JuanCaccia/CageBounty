@@ -142,6 +142,7 @@ class AuthorizedProgramPolicy(BaseModel):
     allow_request_body: bool = False
     max_requests_per_minute: int = Field(default=10, ge=1, le=60)
     max_requests_per_run: int = Field(default=3, ge=1, le=12)
+    max_requests_per_suite: int = Field(default=30, ge=3, le=300)
     max_concurrency: Literal[1] = 1
     required_headers: dict[str, str] = Field(default_factory=dict)
 
@@ -347,6 +348,51 @@ def _default_dns_resolver(host: str, port: int) -> tuple[str, ...]:
     return tuple(ips)
 
 
+class LiveRateBudget:
+    """Shared sequential rate pacer and global request ceiling across a live suite (Gate 4)."""
+
+    def __init__(
+        self,
+        *,
+        max_requests: int,
+        max_requests_per_minute: int,
+        clock: Callable[[], float] | None = None,
+        sleeper: Callable[[float], None] | None = None,
+    ) -> None:
+        if max_requests < 1 or max_requests_per_minute < 1:
+            raise PolicyViolation("LiveRateBudget limits must be >= 1")
+        self._max_requests = max_requests
+        self._min_interval = 60.0 / float(max_requests_per_minute)
+        self._clock = time.monotonic if clock is None else clock
+        self._sleeper = time.sleep if sleeper is None else sleeper
+        self._last_request_at: float | None = None
+        self._used = 0
+
+    @property
+    def used(self) -> int:
+        return self._used
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self._max_requests - self._used)
+
+    def check_capacity(self) -> None:
+        if self._used >= self._max_requests:
+            raise PolicyViolation(
+                f"Global live suite request ceiling exceeded ({self._max_requests})"
+            )
+
+    def acquire(self) -> None:
+        self.check_capacity()
+        now = self._clock()
+        if self._last_request_at is not None:
+            elapsed = now - self._last_request_at
+            if elapsed < self._min_interval:
+                self._sleeper(self._min_interval - elapsed)
+        self._last_request_at = self._clock()
+        self._used += 1
+
+
 class LiveScopePolicy:
     """Fail-closed live HTTPS scope policy with DNS IP pinning and per-program rate limiting."""
 
@@ -359,6 +405,7 @@ class LiveScopePolicy:
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
         ip_validator: Callable[[str], bool] | None = None,
+        shared_budget: LiveRateBudget | None = None,
     ) -> None:
         if not isinstance(program_policy, AuthorizedProgramPolicy):
             raise PolicyViolation(
@@ -420,6 +467,7 @@ class LiveScopePolicy:
         self._clock = time.monotonic if clock is None else clock
         self._sleeper = time.sleep if sleeper is None else sleeper
         self._ip_validator = is_public_routable_ip if ip_validator is None else ip_validator
+        self._shared_budget = shared_budget
         self._min_interval = 60.0 / float(program_policy.max_requests_per_minute)
         self._last_request_at: float | None = None
         self._authorized_count = 0
@@ -583,6 +631,8 @@ class LiveScopePolicy:
                 )
 
         # Gate 3: Pre-connect DNS resolution; EVERY resolved IP must pass public IP validation!
+        if self._shared_budget is not None:
+            self._shared_budget.check_capacity()
         try:
             resolved_ips = tuple(self._dns_resolver(host, port))
         except OSError as exc:
@@ -596,13 +646,16 @@ class LiveScopePolicy:
                 )
         pinned_ip = resolved_ips[0]
 
-        # Gate 4: Conservative per-program rate pacing
-        now = self._clock()
-        if self._last_request_at is not None:
-            elapsed = now - self._last_request_at
-            if elapsed < self._min_interval:
-                self._sleeper(self._min_interval - elapsed)
-        self._last_request_at = self._clock()
+        # Gate 4: Conservative per-program rate pacing (shared across suite when configured)
+        if self._shared_budget is not None:
+            self._shared_budget.acquire()
+        else:
+            now = self._clock()
+            if self._last_request_at is not None:
+                elapsed = now - self._last_request_at
+                if elapsed < self._min_interval:
+                    self._sleeper(self._min_interval - elapsed)
+            self._last_request_at = self._clock()
         self._authorized_count += 1
 
         port_suffix = "" if port == 443 else f":{port}"

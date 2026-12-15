@@ -872,6 +872,401 @@ def import_capture_drafts(
     )
 
 
+_AUX_SAFE_HEADERS = frozenset(
+    {
+        "origin",
+        "x-tenant-id",
+        "x-requested-with",
+        "accept-version",
+        "x-client-version",
+        "x-org-id",
+        "x-workspace-id",
+    }
+)
+_CSRF_HEADER_CANDIDATES = frozenset({"x-csrf-token", "x-xsrf-token", "csrf-token"})
+
+
+def _extract_flat_json_leaves(raw_body: str | None) -> dict[str, Any]:
+    """Extract dotted JSON leaf paths in memory for A/B diffing (values are never persisted)."""
+    if not raw_body:
+        return {}
+    try:
+        parsed = json.loads(raw_body)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+    if not isinstance(parsed, (dict, list)):
+        return {}
+
+    leaves: dict[str, Any] = {}
+
+    def _walk(node: Any, prefix: tuple[JsonPathSegment, ...]) -> None:
+        if len(prefix) > 6 or len(leaves) >= 128:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if not isinstance(k, str) or not k.strip() or "." in k:
+                    continue
+                new_prefix = (*prefix, k)
+                if isinstance(v, (dict, list)):
+                    _walk(v, new_prefix)
+                elif isinstance(v, (str, int)) and not isinstance(v, bool):
+                    dotted = ".".join(f"[{p}]" if isinstance(p, int) else p for p in new_prefix)
+                    leaves[dotted] = v
+        elif isinstance(node, list) and node:
+            _walk(node[0], (*prefix, 0))
+
+    _walk(parsed, ())
+    return leaves
+
+
+def _diff_ab_marker_paths(
+    body_a: str | None,
+    body_b: str | None,
+    *,
+    id_a: str,
+    id_b: str,
+) -> tuple[list[str], str | None]:
+    """Compare JSON responses A and B in memory to find differing marker paths (zero PII saved)."""
+    leaves_a = _extract_flat_json_leaves(body_a)
+    leaves_b = _extract_flat_json_leaves(body_b)
+    if not leaves_a or not leaves_b:
+        return [], None
+
+    scored_markers: list[tuple[int, int, str]] = []
+    matched_id_path: str | None = None
+    for dotted in sorted(set(leaves_a) & set(leaves_b)):
+        va = leaves_a[dotted]
+        vb = leaves_b[dotted]
+        if str(va) == id_a and str(vb) == id_b:
+            if matched_id_path is None:
+                matched_id_path = dotted
+            continue
+        if isinstance(va, str) and isinstance(vb, str):
+            sa = va.strip()
+            sb = vb.strip()
+            if sa != sb and len(sa) >= 3 and len(sb) >= 3:
+                leaf_key = dotted.rsplit(".", 1)[-1].lower()
+                # Deprioritize timestamps like createdAt / updatedAt
+                if leaf_key.endswith("at") or "time" in leaf_key or "date" in leaf_key:
+                    score = 0
+                elif any(h in leaf_key for h in _MARKER_KEY_HINTS):
+                    score = 3
+                else:
+                    score = 2
+                scored_markers.append((-score, len(dotted), dotted))
+
+    scored_markers.sort()
+    return [item[2] for item in scored_markers], matched_id_path
+
+
+def _detect_aux_headers_and_csrf(
+    headers: tuple[tuple[str, str], ...],
+) -> tuple[dict[str, str], str | None, list[str]]:
+    """Extract safe non-secret auxiliary headers and detect runtime CSRF header name + secrets."""
+    aux: dict[str, str] = {}
+    csrf_header: str | None = None
+    extra_secrets: list[str] = []
+    for name, value in headers:
+        clean_name = name.strip()
+        clean_val = value.strip()
+        lower = clean_name.lower()
+        if not clean_val:
+            continue
+        if lower in _CSRF_HEADER_CANDIDATES:
+            if len(clean_val) >= MIN_SECRET_LENGTH:
+                extra_secrets.append(clean_val)
+            if csrf_header is None and _SAFE_HEADER_NAME_RE.fullmatch(clean_name):
+                csrf_header = clean_name
+        elif (
+            lower in _AUX_SAFE_HEADERS
+            and _SAFE_HEADER_NAME_RE.fullmatch(clean_name)
+            and len(clean_val) <= 256
+            and all(32 <= ord(ch) < 127 for ch in clean_val)
+        ):
+            aux[clean_name] = clean_val
+    return aux, csrf_header, extra_secrets
+
+
+def _load_capture_exchanges(
+    path: Path,
+) -> tuple[Literal["har", "burp_xml"], str, list[_ParsedExchange], bool]:
+    raw_bytes = _read_bounded_capture(path)
+    source_digest = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        raw_text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise CaptureImportError("Capture file must be valid UTF-8 text") from exc
+    stripped = raw_text.lstrip()
+    if path.suffix.lower() == ".xml" or stripped.startswith("<"):
+        fmt: Literal["har", "burp_xml"] = "burp_xml"
+        exchanges, truncated = _parse_burp_xml_exchanges(raw_text)
+    else:
+        fmt = "har"
+        exchanges, truncated = _parse_har_exchanges(raw_text)
+    return fmt, source_digest, exchanges, truncated
+
+
+def _extract_exchange_signature(
+    ex: _ParsedExchange,
+) -> tuple[
+    str | None,
+    tuple[str, str, tuple[str, ...], str] | None,
+    str,
+    dict[str, str] | None,
+    dict[str, Any] | None,
+    Literal["path", "query", "body"] | None,
+    str | None,
+]:
+    parsed_url = urlsplit(ex.url)
+    if ex.method not in ("GET", "POST"):
+        return "unsupported_method", None, parsed_url.path or "/", None, None, None, None
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+        return "invalid_url", None, parsed_url.path or "/", None, None, None, None
+    if any(parsed_url.path.lower().endswith(ext) for ext in _STATIC_EXTENSIONS):
+        return "static_asset", None, parsed_url.path or "/", None, None, None, None
+
+    path_template = parsed_url.path
+    query_template: dict[str, str] | None = None
+    body_template: dict[str, Any] | None = None
+    param_location: Literal["path", "query", "body"] | None = None
+    observed_id: str | None = None
+
+    if ex.method == "POST":
+        body_template, observed_id = _parameterize_json_body(ex.request_body)
+        if body_template is not None and observed_id is not None:
+            param_location = "body"
+    else:
+        q_tpl, q_id = _parameterize_query(parsed_url.query)
+        if q_tpl is not None and q_id is not None:
+            query_template = q_tpl
+            observed_id = q_id
+            param_location = "query"
+        else:
+            p_tpl, p_id = _parameterize_path(parsed_url.path)
+            if p_id is not None:
+                path_template = p_tpl
+                observed_id = p_id
+                param_location = "path"
+
+    if param_location is None or observed_id is None:
+        return "no_resource_id_parameter", None, parsed_url.path or "/", None, None, None, None
+    try:
+        validate_path_template(path_template)
+    except ValueError:
+        return "invalid_path_template", None, parsed_url.path or "/", None, None, None, None
+
+    sig = (
+        ex.method,
+        path_template,
+        tuple(sorted(query_template.keys())) if query_template else (),
+        param_location,
+    )
+    return None, sig, path_template, query_template, body_template, param_location, observed_id
+
+
+def import_dual_capture_drafts(
+    path_a: Path,
+    path_b: Path,
+    *,
+    target_port: int | None = None,
+) -> CaptureDraftReport:
+    """Compare captures from Identity A and Identity B to auto-pair IDs and marker JSON paths.
+
+    Security invariant: never persists credentials or raw response PII from either capture.
+    """
+    fmt_a, digest_a, exchanges_a, trunc_a = _load_capture_exchanges(path_a)
+    _fmt_b, digest_b, exchanges_b, trunc_b = _load_capture_exchanges(path_b)
+    combined_digest = hashlib.sha256(f"{digest_a}:{digest_b}".encode("ascii")).hexdigest()
+
+    # Index valid parameterized exchanges from capture B by structural signature.
+    b_by_sig: dict[tuple[str, str, tuple[str, ...], str], tuple[_ParsedExchange, str]] = {}
+    for ex_b in exchanges_b:
+        err_b, sig_b, _, _, _, _, obs_id_b = _extract_exchange_signature(ex_b)
+        if err_b is None and sig_b is not None and obs_id_b is not None and sig_b not in b_by_sig:
+            b_by_sig[sig_b] = (ex_b, obs_id_b)
+
+    drafts: list[DraftCandidate] = []
+    seen_signatures: set[tuple[str, str, tuple[str, ...], str]] = set()
+    skipped = 0
+    skip_reasons: dict[str, int] = {}
+    skipped_entries: list[SkippedEntrySummary] = []
+    truncated = trunc_a or trunc_b
+
+    def _record_skip(idx: int, method: str, raw_path: str, reason: str) -> None:
+        nonlocal skipped
+        skipped += 1
+        skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+        skipped_entries.append(
+            SkippedEntrySummary(
+                entry_index=idx,
+                method=sanitize_untrusted_text(method or "UNKNOWN")[:16] or "UNKNOWN",
+                path_redacted=sanitize_untrusted_text(raw_path or "/")[:256] or "/",
+                reason=reason,
+            )
+        )
+
+    for entry_idx, ex_a in enumerate(exchanges_a, start=1):
+        (
+            skip_err,
+            sig,
+            path_template,
+            query_template,
+            body_template,
+            param_location,
+            observed_id_a,
+        ) = _extract_exchange_signature(ex_a)
+        if skip_err is not None or sig is None or param_location is None or observed_id_a is None:
+            _record_skip(entry_idx, ex_a.method, path_template, skip_err or "invalid_entry")
+            continue
+        if sig in seen_signatures:
+            _record_skip(entry_idx, ex_a.method, path_template, "duplicate_signature")
+            continue
+        seen_signatures.add(sig)
+        if len(drafts) >= _MAX_DRAFTS:
+            truncated = True
+            break
+
+        auth_scheme, auth_header, auth_cookie, secrets_a = _detect_auth_and_secrets(
+            ex_a.request_headers
+        )
+        aux_headers, csrf_header, csrf_secrets_a = _detect_aux_headers_and_csrf(
+            ex_a.request_headers
+        )
+        all_secrets = list(secrets_a) + list(csrf_secrets_a)
+
+        parsed_url = urlsplit(ex_a.url)
+        observed_origin = (
+            f"{parsed_url.scheme}://{parsed_url.hostname}:{parsed_url.port}"
+            if parsed_url.port is not None
+            else f"{parsed_url.scheme}://{parsed_url.hostname}"
+        )
+        effective_port = target_port
+        if effective_port is None:
+            if (
+                parsed_url.scheme == "http"
+                and parsed_url.hostname == "127.0.0.1"
+                and parsed_url.port is not None
+            ):
+                effective_port = parsed_url.port
+            else:
+                effective_port = 8765
+
+        response_mode, content_type, marker_path, id_path = _infer_response_contract(
+            ex_a.response_headers, ex_a.response_body, observed_id_a
+        )
+        res_a, res_b, res_neg = _derive_distinct_resource_ids(observed_id_a)
+        notes: list[str] = []
+
+        matched_b = b_by_sig.get(sig)
+        if matched_b is not None:
+            ex_b, observed_id_b = matched_b
+            _, _, _, secrets_b = _detect_auth_and_secrets(ex_b.request_headers)
+            _, _, csrf_secrets_b = _detect_aux_headers_and_csrf(ex_b.request_headers)
+            all_secrets.extend(secrets_b)
+            all_secrets.extend(csrf_secrets_b)
+
+            if observed_id_b != res_a and _SAFE_RESOURCE_ID_RE.fullmatch(observed_id_b):
+                res_b = observed_id_b
+                if res_neg in (res_a, res_b):
+                    res_neg = "999999997" if _NUMERIC_ID_RE.fullmatch(res_a) else "res-missing-997"
+                notes.append(
+                    f"Matched A/B capture: paired resource_a_id={res_a!r} and "
+                    f"resource_b_id={res_b!r}."
+                )
+            else:
+                notes.append(
+                    "Matched A/B capture on endpoint, but observed IDs were identical; "
+                    "review resource_b_id manually."
+                )
+
+            diff_paths, diff_id_path = _diff_ab_marker_paths(
+                ex_a.response_body, ex_b.response_body, id_a=res_a, id_b=res_b
+            )
+            if diff_id_path is not None:
+                id_path = diff_id_path
+            if diff_paths:
+                marker_path = diff_paths[0]
+                notes.append(
+                    "A/B diff candidate marker paths (values never persisted): "
+                    + ", ".join(diff_paths[:5])
+                )
+        else:
+            notes.append(
+                f"Observed only in capture A ({param_location} parameter); "
+                "review resource_b_id and marker_json_path."
+            )
+
+        redactor = Redactor(all_secrets)
+        if observed_origin != f"http://127.0.0.1:{effective_port}":
+            clean_origin = sanitize_untrusted_text(redactor.redact_text(observed_origin))
+            notes.append(
+                f"Capture targeted {clean_origin}; local draft mapped to "
+                f"http://127.0.0.1:{effective_port} (live testing disabled)."
+            )
+
+        draft_idx = len(drafts) + 1
+        draft_id = _slugify_name(ex_a.method, path_template, draft_idx)
+        method_typed: HttpMethod = "POST" if ex_a.method == "POST" else "GET"
+
+        try:
+            tc = build_test_case_template(
+                name=f"Draft {draft_idx}: {ex_a.method} {path_template}"[:120],
+                port=effective_port,
+                path_template=path_template,
+                resource_a_id=res_a,
+                resource_b_id=res_b,
+                negative_resource_id=res_neg,
+                generate_markers=True,
+                marker_json_path=marker_path,
+                resource_id_json_path=id_path,
+                method=method_typed,
+                auth_scheme=auth_scheme,
+                auth_header_name=auth_header,
+                auth_cookie_name=auth_cookie,
+                csrf_header_name=csrf_header,
+                csrf_token_ref="CAGEBOUNTY_CSRF_A" if csrf_header is not None else None,
+                extra_headers=aux_headers or None,
+                query_template=query_template,
+                request_body_template=body_template,
+                response_mode=response_mode,
+                expected_content_type_prefix=content_type,
+                schema_version=2,
+            )
+        except ValueError:
+            _record_skip(entry_idx, ex_a.method, path_template, "contract_validation_error")
+            continue
+
+        draft_serialized = json.dumps(tc.model_dump(mode="json"))
+        if redactor.redact_text(draft_serialized) != draft_serialized:
+            _record_skip(entry_idx, ex_a.method, path_template, "secret_redaction_collision")
+            continue
+
+        drafts.append(
+            DraftCandidate(
+                draft_id=draft_id,
+                observed_origin=sanitize_untrusted_text(redactor.redact_text(observed_origin)),
+                observed_method=method_typed,
+                observed_path_template=path_template,
+                parameter_location=param_location,
+                detected_auth_scheme=auth_scheme,
+                test_case=tc,
+                notes=tuple(notes),
+            )
+        )
+
+    return CaptureDraftReport(
+        source_format=fmt_a,
+        source_digest=combined_digest,
+        entries_inspected=len(exchanges_a) + len(exchanges_b),
+        skipped_count=skipped,
+        skip_reasons=dict(sorted(skip_reasons.items())),
+        skipped_entries=tuple(skipped_entries),
+        truncated=truncated,
+        drafts=tuple(drafts),
+        live_testing_enabled=False,
+    )
+
+
 def render_capture_draft_text(report: CaptureDraftReport, *, verbose: bool = False) -> str:
     lines = [
         f"Capture Format       : {report.source_format}",
